@@ -1,0 +1,39 @@
+[package]
+name = "b30-app"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "Bye30FPS"
+path = "src/main.rs"
+
+[features]
+# The options --record and --act, for measurements.
+measure = ["b30-media/measure"]
+
+[dependencies]
+b30-core = { path = "../core" }
+b30-media = { path = "../media" }
+block2 = "0.6"
+dispatch2 = { version = "0.3", default-features = false, features = ["std", "alloc", "block2", "objc2"] }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std", "block2", "objc2-core-foundation", "objc2-quartz-core",
+    "NSAccessibility", "NSAccessibilityConstants", "NSAccessibilityProtocols", "NSAlert", "NSAnimation", "NSAnimationContext",
+    "NSAppearance", "NSApplication", "NSAttributedString", "NSBox", "NSButton", "NSButtonCell", "NSCell", "NSColor", "NSControl",
+    "NSCursor", "NSEvent", "NSFont", "NSFontDescriptor", "NSGlassEffectView", "NSGraphics", "NSImage", "NSImageView", "NSLayoutAnchor",
+    "NSLayoutConstraint", "NSLayoutGuide", "NSMenu", "NSMenuItem", "NSMenuItemBadge", "NSPopUpButton", "NSResponder", "NSRunningApplication", "NSScreen",
+    "NSScrollView", "NSSegmentedControl", "NSShadow", "NSSlider", "NSStackView", "NSStatusBar", "NSStatusBarButton", "NSStatusItem",
+    "NSStringDrawing", "NSSwitch", "NSText", "NSTextField", "NSTrackingArea", "NSUserInterfaceLayout", "NSView", "NSWindow", "NSWorkspace",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std", "block2", "objc2-core-foundation",
+    "NSArray", "NSAttributedString", "NSDictionary", "NSDistributedNotificationCenter", "NSGeometry", "NSNotification", "NSObject", "NSProcessInfo", "NSString", "NSTimer", "NSURL", "NSValue",
+    "NSUserDefaults",
+] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CADisplayLink", "CALayer", "CAMetalLayer"] }
+
+[dev-dependencies]
+# Draws text without a window.
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSBitmapImageRep", "NSGraphicsContext", "NSImageRep"] }

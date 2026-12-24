@@ -1,0 +1,9 @@
+[package]
+name = "b30-bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+b30-core = { path = "../core" }
+b30-media = { path = "../media" }

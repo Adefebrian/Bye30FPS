@@ -1,0 +1,74 @@
+[package]
+name = "b30-media"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "b30_media"
+
+[features]
+# Records what is shown and copies generated images, for measurements.
+measure = []
+
+[dependencies]
+b30-core = { path = "../core" }
+block2 = "0.6"
+dispatch2 = { version = "0.3", default-features = false, features = ["std", "alloc", "block2", "objc2"] }
+objc2 = { version = "0.6", features = ["exception"] }
+objc2-av-foundation = { version = "0.3", default-features = false, features = [
+    "std", "block2", "objc2-core-media",
+    "AVCaptureDevice", "AVCaptureInput", "AVCaptureOutput", "AVCaptureOutputBase", "AVCaptureSession",
+    "AVCaptureVideoDataOutput", "AVError", "AVMediaFormat",
+] }
+objc2-core-audio = { version = "0.3", default-features = false, features = [
+    "std", "block2", "dispatch2", "objc2", "objc2-core-audio-types", "AudioHardware", "HostTime",
+] }
+objc2-core-audio-types = { version = "0.3", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "std", "CFBase", "CFDate", "CFDictionary", "CFNumber", "CFRunLoop", "CFString",
+] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGColorSpace"] }
+objc2-core-media = { version = "0.3", default-features = false, features = [
+    "std", "objc2", "objc2-core-video", "CMFormatDescription", "CMSampleBuffer", "CMSync", "CMTime",
+] }
+objc2-core-video = { version = "0.3", default-features = false, features = [
+    "std", "objc2", "objc2-io-surface", "objc2-metal",
+    "CVBase", "CVBuffer", "CVImageBuffer", "CVMetalTexture", "CVMetalTextureCache",
+    "CVPixelBuffer", "CVPixelBufferIOSurface", "CVPixelBufferPool", "CVReturn",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std", "block2", "NSArray", "NSDictionary", "NSError", "NSException", "NSNotification", "NSOperation", "NSRunLoop", "NSString", "NSValue",
+] }
+# Not named in the code: objc2-core-video needs the CoreFoundation half of this crate switched on.
+objc2-io-surface = { version = "0.3", default-features = false, features = [
+    "std", "objc2-core-foundation", "IOSurfaceRef", "IOSurfaceTypes",
+] }
+objc2-metal = { version = "0.3", default-features = false, features = [
+    "std", "block2", "objc2-core-foundation",
+    "MTLAllocation", "MTLBlitCommandEncoder", "MTLBuffer", "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue",
+    "MTLComputeCommandEncoder", "MTLComputePipeline", "MTLDevice", "MTLLibrary",
+    "MTLDrawable", "MTLEvent", "MTLPixelFormat", "MTLRenderCommandEncoder", "MTLRenderPass", "MTLRenderPipeline", "MTLResource",
+    "MTLTexture", "MTLTypes",
+] }
+objc2-metal-fx = { version = "0.3", default-features = false, features = ["std", "MTLFXSpatialScaler"] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = [
+    "std", "objc2-core-foundation", "objc2-core-graphics", "objc2-metal",
+    "CADisplayLink", "CAFrameRateRange", "CALayer", "CAMetalLayer",
+] }
+objc2-video-toolbox = { version = "0.3", default-features = false, features = [
+    "std", "block2", "objc2", "objc2-core-media", "objc2-core-video", "objc2-foundation",
+    "VTFrameProcessor", "VTFrameProcessorConfiguration", "VTFrameProcessorFrame",
+    "VTFrameProcessorParameters", "VTFrameProcessor_FrameRateConversion",
+    "VTFrameProcessor_LowLatencyFrameInterpolation",
+    "VTFrameProcessor_LowLatencySuperResolutionScaler", "VTFrameProcessor_OpticalFlow",
+    "VTMotionEstimationSession", "VTMotionEstimationSessionProperties",
+] }
+
+[dev-dependencies]
+# Apple's own frame interpolation, which a test compares ours with.
+objc2-video-toolbox = { version = "0.3", default-features = false, features = [
+    "objc2-core-media", "objc2-foundation", "VTPixelTransferSession", "VTSession",
+    "VTFrameProcessor", "VTFrameProcessorConfiguration", "VTFrameProcessorFrame",
+    "VTFrameProcessorParameters", "VTFrameProcessor_LowLatencyFrameInterpolation",
+] }

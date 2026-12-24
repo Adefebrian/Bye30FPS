@@ -1,0 +1,13 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+# The synthetic scene is rendered on the CPU; unoptimized it would dominate every test.
+[profile.dev.package.b30-media]
+opt-level = 3
+
+# Panics must unwind: they are caught where Objective-C calls us.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

@@ -1,5 +1,6 @@
 //! Apple's engine behind [`FrameGen`]. The first run on a Mac takes long, because the models are prepared then.
 
+use std::cell::Cell;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -26,7 +27,8 @@ fn loaded(gpu: &Gpu, scene: &SyntheticScene) -> Option<FrameGen> {
         let asked = Instant::now();
         let pair = generator.begin_pair(&a, &b, &FrameGenParams::default());
         match pair.verdict() {
-            Verdict::Ready => return Some(generator),
+            // The first pair of a scene that moves gets no images.
+            Verdict::PartCut => return Some(generator),
             Verdict::Loading => assert!(
                 asked.elapsed() < Duration::from_millis(100),
                 "real frames waited {:?} for the engine",
@@ -70,6 +72,7 @@ fn images_are_where_the_scene_would_be() {
     };
     let at = |t: f64| scene.frame(t).unwrap();
     let (a, b) = (at(1.0), at(1.0 + DT));
+    generator.begin_pair(&at(1.0 - DT), &a, &FrameGenParams::default());
     let pair = generator.begin_pair(&a, &b, &FrameGenParams::default());
     assert_eq!(pair.verdict(), &Verdict::Ready);
     // The engine that the user gets, which can make all of them.
@@ -108,6 +111,7 @@ fn images_have_the_levels_of_their_frames() {
         let at = |t: f64| scene.frame(t).unwrap().with_levels(levels);
         let start = 1.0 + i as f64;
         let (a, b) = (at(start), at(start + DT));
+        generator.begin_pair(&at(start - DT), &a, &FrameGenParams::default());
         let pair = generator.begin_pair(&a, &b, &FrameGenParams::default());
         for phase in [0.25, 0.5] {
             let made = finished(&mut generator, &pair, phase);
@@ -147,8 +151,9 @@ fn still_after(generator: &mut FrameGen, way: AppleWay, scene: &SyntheticScene) 
     assert!(mean[0] < 1.0 && mean[1] < 1.0, "{mean:.3?}");
 }
 
+/// The first pair after the cut has none either, because nobody knows yet what stands still in front of the new scene.
 #[test]
-fn no_image_crosses_a_cut_and_the_next_pair_is_clean() {
+fn no_image_crosses_a_cut_and_then_they_are_clean() {
     let gpu = Gpu::new().unwrap();
     let scene = SyntheticScene::new(W, H, 4);
     let Some(mut generator) = loaded(&gpu, &scene) else {
@@ -157,10 +162,13 @@ fn no_image_crosses_a_cut_and_the_next_pair_is_clean() {
     let params = FrameGenParams::default();
     let after = SyntheticScene::new(W, H, 9);
     let before = scene.frame(1.0).unwrap();
-    let [a, b] = [2.0, 2.0 + DT].map(|t| after.frame(t).unwrap());
-    let cut = generator.begin_pair(&before, &a, &params);
+    let [first, a, b] = [2.0 - DT, 2.0, 2.0 + DT].map(|t| after.frame(t).unwrap());
+    let cut = generator.begin_pair(&before, &first, &params);
     println!("across the cut: {:?}", cut.verdict());
     assert!(generator.render(&cut, 0.5).is_none(), "{:?}", cut.verdict());
+    let new = generator.begin_pair(&first, &a, &params);
+    assert_eq!(new.verdict(), &Verdict::PartCut);
+    assert!(generator.render(&new, 0.5).is_none());
     let pair = generator.begin_pair(&a, &b, &params);
     let made = finished(&mut generator, &pair, 0.5);
     let truth = after.frame(2.0 + DT / 2.0).unwrap();
@@ -355,5 +363,177 @@ fn a_ball(way: AppleWay) {
             there * 10 > count * 8,
             "{way:?}: only {there} of {count} are there"
         );
+    });
+}
+
+/// A field with an outline, as bars and maps have. Nothing in its middle says that it stands still.
+fn field(x: f64, y: f64, [w, h]: [f64; 2]) -> Option<f64> {
+    let (x, y) = (x - 300.0, y - 700.0);
+    let within = |by: f64| (by..w - by).contains(&x) && (by..h - by).contains(&y);
+    within(0.0).then(|| if within(2.0) { 230.0 } else { 16.0 })
+}
+
+fn field_in_front(size: [f64; 2], i: f64) -> Frame {
+    painted(i / 30.0, move |x, y| {
+        field(x, y, size).unwrap_or_else(|| ground(x + 30.0 * i, y + 12.0 * i))
+    })
+}
+
+fn assert_whole(made: &Frame, size: [f64; 2]) {
+    let made = made.read_nv12().unwrap();
+    let (mut off, mut count, mut twice) = (0, 0, 0);
+    for y in 640..960 {
+        for x in 200..660 {
+            let made = made[y * W as usize + x];
+            if let Some(luma) = field(x as f64, y as f64, size) {
+                off += u32::from(f64::from(made) - luma > 12.0 || luma - f64::from(made) > 12.0);
+                count += 1;
+            } else {
+                // The scene is never brighter than 190.
+                twice += u32::from(made > 205);
+            }
+        }
+    }
+    println!("{size:?}: {off} of {count} pixels are off, and {twice} show it beside its place");
+    assert!(off * 100 < count, "{off} of {count} pixels are off");
+    assert!(twice * 100 < count, "{twice} beside a field of {count}");
+}
+
+#[test]
+fn a_bar_is_whole_from_the_first_image_after_a_cut_on() {
+    const SIZE: [f64; 2] = [260.0, 20.0];
+    let scene = |i: f64| field_in_front(SIZE, i);
+    with(AppleWay::Conversion, scene, |generator| {
+        let params = FrameGenParams::default();
+        let other = SyntheticScene::new(W, H, 9).frame(0.1).unwrap();
+        let cut = generator.begin_pair(&scene(3.0), &other, &params);
+        assert_eq!(cut.verdict(), &Verdict::SceneCut);
+        generator.begin_pair(&scene(19.0), &scene(20.0), &params);
+        let pair = generator.begin_pair(&scene(20.0), &scene(21.0), &params);
+        assert_whole(&finished(generator, &pair, 0.5), SIZE);
+    });
+}
+
+/// A map, through which a quarter of the scene shines. It takes some pairs until all of it is known.
+fn map_in_front(i: f64) -> Frame {
+    painted(i / 30.0, move |x, y| {
+        let behind = ground(x + 30.0 * i, y + 12.0 * i);
+        let (across, down) = ((x - 300.0) / 44.0, (y - 700.0) / 36.0);
+        if !(0.0..7.0).contains(&across) || !(0.0..5.0).contains(&down) {
+            return behind;
+        }
+        let street = across.fract() * 44.0 < 6.0 || down.fract() * 36.0 < 6.0;
+        let block = 90.0 + 22.0 * f64::from((across as u32 * 7 + down as u32 * 13) % 5);
+        0.75 * if street { 220.0 } else { block } + 0.25 * behind
+    })
+}
+
+/// How many pixels of the map are off between the frames 15 and 16.
+fn torn_map(leaves_out_one_before: bool) -> i32 {
+    let torn = Cell::new(i32::MAX);
+    with(AppleWay::Conversion, map_in_front, |generator| {
+        let mut made = None;
+        for i in (0..16).filter(|i| *i != 14 || !leaves_out_one_before) {
+            let [a, b] = [0.0, 1.0].map(|k| map_in_front(f64::from(i) + k));
+            let pair = generator.begin_pair(&a, &b, &FrameGenParams::default());
+            made = Some(finished(generator, &pair, 0.5));
+        }
+        let [made, truth] =
+            [made.unwrap(), map_in_front(15.5)].map(|frame| frame.read_nv12().unwrap());
+        let mut count = 0;
+        for y in 700..880 {
+            for x in 300..608 {
+                let at = y * W as usize + x;
+                count += i32::from(made[at].abs_diff(truth[at]) > 24);
+            }
+        }
+        torn.set(count);
+    });
+    torn.get()
+}
+
+/// The pipeline leaves out pairs when time is short. What stands still on the screen is the same after one.
+#[test]
+fn a_pair_that_was_left_out_costs_nothing_that_stands_still() {
+    let all = 180 * 308;
+    let [without, with] = [false, true].map(torn_map);
+    println!("{without} of {all} pixels of the map are off, {with} after a pair that was left out");
+    assert!((with - without) * 100 < all, "{without}, and then {with}");
+}
+
+/// Two things that stand still: a symbol that turns into another one at frame 12, and a field on which light falls then.
+#[test]
+fn a_symbol_changes_at_once_but_light_by_degrees() {
+    let symbol = |x: f64, y: f64| (0.0..40.0).contains(&x) && (0.0..40.0).contains(&y);
+    let scene = |i: f64| {
+        painted(i / 30.0, move |x, y| {
+            let (x_symbol, y_symbol) = (x - 300.0, y - 700.0);
+            let changed = i >= 12.0;
+            if symbol(x_symbol, y_symbol) {
+                let along = if changed { x_symbol } else { y_symbol };
+                if along % 10.0 < 5.0 { 230.0 } else { 20.0 }
+            } else if let Some(luma) = field(x - 200.0, y, [120.0, 80.0]) {
+                let texture = 12.0 * ((x / 5.0).sin() + (y / 6.0).sin());
+                let light = if changed { 80.0 } else { 0.0 };
+                if luma > 100.0 {
+                    90.0 + texture + light
+                } else {
+                    16.0 + light
+                }
+            } else {
+                ground(x + 30.0 * i, y + 12.0 * i)
+            }
+        })
+    };
+    with(AppleWay::Conversion, scene, |generator| {
+        let [made, _] = middle_after(generator, 12, scene);
+        let [before, after] = [11.0, 12.0].map(|i| scene(i).read_nv12().unwrap());
+        let (mut torn, mut off) = (0, 0);
+        for y in 700..780 {
+            for x in 300..620 {
+                let at = y * W as usize + x;
+                let [made, before, after] = [made[at], before[at], after[at]];
+                if symbol(x as f64 - 300.0, y as f64 - 700.0) {
+                    torn += u32::from(made.abs_diff(before) > 20);
+                } else if x >= 500 {
+                    off += u32::from(made.abs_diff(before.midpoint(after)) > 12);
+                }
+            }
+        }
+        println!("{torn} of 1600 pixels of the symbol are off, and {off} of 9600 of the field");
+        assert!(torn * 20 < 1600, "{torn} of the symbol");
+        assert!(off * 20 < 9600, "{off} of the field");
+    });
+}
+
+/// The engine would pull them into the picture as dark waves.
+#[test]
+fn the_bars_of_a_film_stay_out_of_the_picture() {
+    const BAR: usize = 64;
+    /// How far waves reach in. The scene moves by 20 lines, and has dark places of its own.
+    const NEAR: usize = 40;
+    let (w, h) = (W as usize, H as usize);
+    let scene = |i: f64| {
+        painted(i / 30.0, move |x, y| {
+            if (BAR as f64..(h - BAR) as f64).contains(&y) {
+                ground(x + 24.0 * i, y + 20.0 * i)
+            } else {
+                16.0
+            }
+        })
+    };
+    with(AppleWay::Conversion, scene, |generator| {
+        let [made, truth] = middle_after(generator, 3, scene);
+        let mut dark = 0;
+        for (i, (made, truth)) in made[..w * h].iter().zip(&truth).enumerate() {
+            let line = (i / w).min(h - 1 - i / w);
+            if line < BAR {
+                assert_eq!(*made, 16, "a bar at {}, {}", i % w, i / w);
+            } else if line < BAR + NEAR {
+                dark += u32::from(*made < 35 && *truth >= 45);
+            }
+        }
+        println!("{dark} dark pixels next to the bars");
+        assert!(dark < 50, "{dark} dark pixels next to the bars");
     });
 }

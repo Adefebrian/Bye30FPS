@@ -1,10 +1,10 @@
 // Images between two real frames where Apple's engine is too slow to make them at their size.
 //
-// Frames that are larger than it can make in time: its image of small copies is the base. The real frames, carried along the
-// motion, take its place at their full size, but only where they look like it: a wrong vector costs sharpness in its place and
-// cannot tear the picture.
+// Frames that are larger than it can make in time: its image of small copies is the base. Whatever it shows is looked for in the
+// real frames, first where the motion leads to, and they take its place at their full size, but only where they look like it: a
+// wrong place costs sharpness there and cannot tear the picture.
 //
-// Frames that follow each other too quickly for any image of it: `hybrid_carried` at the end.
+// Frames that follow each other too quickly for any image of it, and images that are near a real frame: `hybrid_carried` at the end.
 //
 // "Small" is the part of a frame inside the console's black margin at the size of Apple's image. All places and all motion
 // are in pixels of it. What stands still, `hud`, is found by `still.metal` on the small copies.
@@ -14,15 +14,17 @@ struct Hybrid {
     float2 from;        // where the part inside the margin starts in it, even
     float2 size;        // and how large that is, even
     float2 small;
+    float2 first, last; // what of the small size is picture: not the black bars of a film, nor a margin that is still there
     float phase;        // when the image is, from 0 to 1
     float strength;     // 1 shows generated images as they are, 0 the nearest real frame
+    float sharp;        // of the filter that moves a real frame by parts of a pixel, see `hybrid_shares`
 };
 
 constexpr sampler hybrid_linear(coord::normalized, filter::linear, address::clamp_to_edge);
 constexpr sampler hybrid_nearest(coord::normalized, filter::nearest, address::clamp_to_edge);
 
 static bool hybrid_outside(float2 p, constant Hybrid &h) {
-    return any(p < 0.0) || any(p > h.small);
+    return any(p < h.first) || any(p > h.last);
 }
 
 static float2 hybrid_flow(texture2d<float> flow, float2 p, constant Hybrid &h) {
@@ -53,7 +55,7 @@ static float hybrid_cubic(texture2d<float> in, float2 p, float2 size, float a, f
                  max(max(most.x, most.y), max(most.z, most.w)));
 }
 
-// Moved by parts of a pixel, Catmull-Rom loses 9 % of the finest detail of a real frame, and this one 3 %.
+// For the base, whose pixels are larger than those of the image.
 constant float HYBRID_SHARP = -0.85;
 
 static float hybrid_catmull(float d) {
@@ -73,7 +75,8 @@ struct HybridTaps {
 // Around which pixels one of the `count` pixels of the copy is made, along one axis.
 static HybridTaps hybrid_taps(uint at, uint count, float from, float size) {
     float step = size / float(count), middle = from + (float(at) + 0.5) * step - 0.5;
-    return {middle, step, from, from + size - 1.0};
+    // In a smaller picture of the frame the margin may end within a pixel, which is then left out as well.
+    return {middle, step, ceil(from - 0.01), floor(from + size + 0.01) - 1.0};
 }
 
 kernel void hybrid_across(texture2d<float, access::read> in [[texture(0)]],
@@ -133,6 +136,99 @@ struct HybridCells {
     float2 cell;        // how large a cell is
     float2 unit;        // and a vector of length 1
 };
+
+// How unlike a patch of `size` around `x` is to the one in the other frame that `v` leads to: the mean difference of 36 places.
+static float hybrid_unlike(texture2d<float> own, texture2d<float> other, float2 x, float2 size, float2 v, constant Hybrid &h) {
+    float sum = 0.0;
+    for (int k = 0; k < 36; k++) {
+        float2 p = x + (float2(k % 6, k / 6) - 2.5) / 5.0 * size;
+        sum += abs(own.sample(hybrid_linear, p / h.small).r - other.sample(hybrid_linear, (p + v) / h.small).r);
+    }
+    return sum / 36.0;
+}
+
+// ---- Once per pair, without Apple's motion: the vectors of the hardware point here and there where there is little to see
+
+// rg: the vector, now in pixels of the small size: of the cells in this place the one whose patch in the other frame is most alike.
+// b: how much there is to see here, from 0 to 1. Only what changes in every direction tells where it was.
+kernel void hybrid_weigh(texture2d<float> flow [[texture(0)]],
+                         texture2d<float> own [[texture(1)]],
+                         texture2d<float> other [[texture(2)]],
+                         texture2d<float, access::write> out [[texture(3)]],
+                         constant Hybrid &h [[buffer(0)]],
+                         constant HybridCells &how [[buffer(1)]],
+                         uint2 at [[thread_position_in_grid]]) {
+    // How many cells of the hardware's motion one of these is wide.
+    int many = max(int(round(float(flow.get_width()) / float(out.get_width()))), 1);
+    int2 end = int2(int(flow.get_width()) - 1, int(flow.get_height()) - 1);
+    float2 size = how.cell * float(many), middle = how.from + (float2(at) + 0.5) * size, d = size / 8.0, best = 0.0;
+    float least = 1e9, across = 0.0, down = 0.0, both = 0.0;
+    for (int i = 0; i < many * many; i++) {
+        float2 v = flow.read(uint2(min(int2(int(at.x) * many + i % many, int(at.y) * many + i / many), end))).rg * how.unit;
+        float cost = many > 1 ? hybrid_unlike(own, other, middle, size, v, h) : 0.0;
+        if (cost < least) {
+            least = cost;
+            best = v;
+        }
+    }
+    for (int k = 0; k < 64; k++) {
+        float2 x = middle + (float2(k % 8, k / 8) - 3.5) * d;
+        float gx = own.sample(hybrid_linear, (x + float2(d.x, 0.0)) / h.small).r - own.sample(hybrid_linear, (x - float2(d.x, 0.0)) / h.small).r;
+        float gy = own.sample(hybrid_linear, (x + float2(0.0, d.y)) / h.small).r - own.sample(hybrid_linear, (x - float2(0.0, d.y)) / h.small).r;
+        across += gx * gx / 64.0;
+        down += gy * gy / 64.0;
+        both += gx * gy / 64.0;
+    }
+    float weakest = 0.5 * (across + down) - length(float2(0.5 * (across - down), both)), seen = sqrt(max(weakest, 0.0));
+    out.write(float4(best, seen / (seen + 0.02), 0.0), at);
+}
+
+// One step towards one motion for what belongs together: out of the vectors of a cell and those around it, and their mean, the one whose
+// patch is most alike and that is nearest to the others. Another thing beside it may move as it likes, that costs no more than so much.
+kernel void hybrid_calm(texture2d<float> flow [[texture(0)]],
+                        texture2d<float> own [[texture(1)]],
+                        texture2d<float> other [[texture(2)]],
+                        texture2d<float, access::write> out [[texture(3)]],
+                        constant Hybrid &h [[buffer(0)]],
+                        constant HybridCells &how [[buffer(1)]],
+                        uint2 at [[thread_position_in_grid]]) {
+    int2 end = int2(int(flow.get_width()) - 1, int(flow.get_height()) - 1);
+    float2 middle = how.from + (float2(at) + 0.5) * how.cell;
+    float pixel = h.small.x / 1920.0, all = 0.0, wide = 0.0;
+    float2 mean = 0.0, far = 0.0;
+    float4 near[9];
+    for (int k = 0; k < 25; k++) {
+        int2 d = int2(k % 5 - 2, k / 5 - 2);
+        float4 f = flow.read(uint2(clamp(int2(int(at.x) + d.x, int(at.y) + d.y), int2(0, 0), end)));
+        float w = (f.b + 0.02) * exp(-float(d.x * d.x + d.y * d.y) / 4.0);
+        far += w * f.xy;
+        wide += w;
+        if (abs(d.x) < 2 && abs(d.y) < 2) {
+            near[(d.y + 1) * 3 + d.x + 1] = f;
+            mean += w * f.xy;
+            all += w;
+        }
+    }
+    float2 best = near[4].xy;
+    float least = 1e9;
+    for (int i = 0; i < 15; i++) {
+        float2 v = i < 9 ? near[i].xy : i == 9 ? mean / all : i == 10 ? far / wide
+            : flow.read(uint2(clamp(int2(int(at.x) + (i == 11 ? 3 : i == 12 ? -3 : 0), int(at.y) + (i == 13 ? 3 : i == 14 ? -3 : 0)), int2(0, 0), end))).xy;
+        float alone = 0.0, sum = 0.0;
+        for (int k = 0; k < 9; k++) {
+            if (k == 4) continue;
+            float w = near[k].b + 0.02;
+            alone += w * min(length(v - near[k].xy) / pixel, 6.0);
+            sum += w;
+        }
+        float cost = hybrid_unlike(own, other, middle, how.cell, v, h) + 0.003 * alone / sum;
+        if (cost < least) {
+            least = cost;
+            best = v;
+        }
+    }
+    out.write(float4(best, near[4].b, 0.0), at);
+}
 
 // The motion from B to A at the size of the guide. First the vectors are mixed smoothly between the cells, and cells as bright as
 // the place count more. Then out of this vector and those of the nine cells around, the one is taken whose patch in the other
@@ -290,6 +386,30 @@ kernel void hybrid_field(texture2d<float, access::write> out [[texture(0)]],
     out.write(float4(v[1], v[2], v[3], v[4]) * n, at);
 }
 
+// How the picture around a place moves as a whole: the mean of what was carried there, over a tenth of its width. What both frames show counts
+// most, so vectors that go here and there on weak texture do not. It is for where the finer motion cannot be believed.
+kernel void hybrid_coarse(texture2d<float, access::write> out [[texture(0)]],
+                          device const float *sums [[buffer(1)]],
+                          constant uint2 &field [[buffer(2)]],
+                          uint2 at [[thread_position_in_grid]]) {
+    float2 step = float2(field) / float2(out.get_width(), out.get_height()), middle = (float2(at) + 0.5) * step;
+    float2 sum = 0.0;
+    float all = 0.0;
+    for (int y = -10; y <= 10; y++) {
+        for (int x = -10; x <= 10; x++) {
+            float2 d = float2(x, y) / 5.0;
+            int2 p = int2(floor(middle + d * step));
+            if (any(p < 0) || any(p >= int2(field))) continue;
+            device const float *v = sums + (p.y * int(field.x) + p.x) * HYBRID_SUMS;
+            float w = exp(-dot(d, d)), much = min(v[0], 4.0);
+            // The mean of a cell on which more came together counts no more than another.
+            sum += w * much / max(v[0], 1e-9) * float2(v[1], v[2]);
+            all += w * much;
+        }
+    }
+    out.write(float4(sum / max(all, 1e-9), all, 0.0), at);
+}
+
 // Where in A and in B the place `x` of the image is, and how much each of them counts.
 struct HybridLooks {
     float2 in_a, in_b;
@@ -307,8 +427,8 @@ static HybridLooks hybrid_looks(texture2d<float> field, texture2d<float> hud, fl
     float all = l.a + l.b;
     l.a /= all;
     l.b /= all;
-    l.in_a = clamp(l.in_a, 1.0, h.small - 1.0);
-    l.in_b = clamp(l.in_b, 1.0, h.small - 1.0);
+    l.in_a = clamp(l.in_a, h.first + 1.0, h.last - 1.0);
+    l.in_b = clamp(l.in_b, h.first + 1.0, h.last - 1.0);
     return l;
 }
 
@@ -318,9 +438,113 @@ static float hybrid_which(HybridLooks l, constant Hybrid &h) {
     return h.phase > 0.5 ? 1.0 - smoothstep(0.6, 0.95, l.a) : smoothstep(0.6, 0.95, l.b);
 }
 
-// r: how far the carried frames can be believed, at half the small size: where the small copies, carried the same way, make the
-// base, and where both frames show the place. gba: how much brighter and of another colour it is there at the time of the image than
-// in the frame that is taken. Light may change from one to the next, and then that of one of them would show as a patch.
+// ---- Once per image of Apple's: where in the real frames the places of it are. It is right more often than its motion.
+
+// How far apart the places of a patch are that is compared, in pixels of the small size. A patch is 25 of them.
+constant float HYBRID_APART = 3.0;
+constant float HYBRID_SAME = 0.003;     // a patch that differs by no more is as good as the same: so much is noise
+constant float HYBRID_NEAR = 0.1;       // ways that differ by no more are one, in pixels
+
+// Nine that are spread over it come first, see `hybrid_apart`.
+constant int HYBRID_FIRST = 9;
+constant int HYBRID_PLACES[25] = {0, 2, 4, 10, 12, 14, 20, 22, 24, 1, 3, 5, 6, 7, 8, 9, 11, 13, 15, 16, 17, 18, 19, 21, 23};
+
+static float2 hybrid_beside(int i) {
+    return (float2(HYBRID_PLACES[i] % 5, HYBRID_PLACES[i] / 5) - 2.0) * HYBRID_APART;
+}
+
+static void hybrid_patch(texture2d<float> in, float2 x, thread float (&patch)[25], constant Hybrid &h) {
+    for (int i = 0; i < 25; i++) patch[i] = in.sample(hybrid_linear, (x + hybrid_beside(i)) / h.small).r;
+}
+
+static float hybrid_difference(thread const float (&e)[25], float off, int count) {
+    float sum = 0.0;
+    off /= float(count);
+    for (int i = 0; i < count; i++) sum += abs(e[i] - off);
+    return sum / float(count) + 0.3 * abs(off);
+}
+
+// How unlike a patch of the base is to the one around `x` in a real frame. Light that is off as a whole counts less than what is
+// different in it. Most candidates are so much worse than `least` that the first places show it, and the others are not asked.
+static float hybrid_apart(texture2d<float> real, float2 x, thread const float (&base)[25], constant Hybrid &h, float least) {
+    float e[25], off = 0.0;
+    for (int i = 0; i < 25; i++) {
+        if (i == HYBRID_FIRST) {
+            float part = hybrid_difference(e, off, HYBRID_FIRST);
+            if (part > 1.5 * least + 0.004) return part;
+        }
+        e[i] = real.sample(hybrid_linear, (x + hybrid_beside(i)) / h.small).r - base[i];
+        off += e[i];
+    }
+    return hybrid_difference(e, off, 25);
+}
+
+// From each cell of the base to its place in A (rg) and in B (ba): as the picture around it moves, as the motion says, or not at all.
+kernel void hybrid_meet(texture2d<float> luma_a [[texture(0)]],
+                        texture2d<float> luma_b [[texture(1)]],
+                        texture2d<float> base [[texture(2)]],
+                        texture2d<float> field [[texture(3)]],
+                        texture2d<float> coarse [[texture(4)]],
+                        texture2d<float, access::write> out [[texture(5)]],
+                        constant Hybrid &h [[buffer(0)]],
+                        uint2 at [[thread_position_in_grid]]) {
+    float2 cell = h.small / float2(out.get_width(), out.get_height()), x = (float2(at) + 0.5) * cell, around = 0.0;
+    float patch[25];
+    hybrid_patch(base, x, patch, h);
+    for (int i = 0; i < 25; i++) around += hybrid_flow(field, x + (float2(i % 5, i / 5) - 2.0) * cell, h) / 25.0;
+    float2 ways[4] = {coarse.sample(hybrid_linear, x / h.small).rg, around, hybrid_flow(field, x, h), float2(0.0)};
+    float2 found[2];
+    for (int of_b = 0; of_b < 2; of_b++) {
+        texture2d<float> real = of_b ? luma_b : luma_a;
+        float part = of_b ? 1.0 - h.phase : -h.phase, least = 1e9;
+        for (int i = 0; i < 4; i++) {
+            float cost = hybrid_apart(real, x + part * ways[i], patch, h, least) + (i == 0 ? 0.0 : i == 1 ? 0.0005 : 0.0015);
+            if (cost < least) least = cost, found[of_b] = part * ways[i];
+        }
+    }
+    out.write(float4(found[0], found[1]), at);
+}
+
+// One step closer: out of the ways of the cells around and those a little beside its own the one that is most like the base and
+// nearest to those of the others. In weak texture, what goes its own way comes out bent.
+kernel void hybrid_closer(texture2d<float> luma_a [[texture(0)]],
+                          texture2d<float> luma_b [[texture(1)]],
+                          texture2d<float> base [[texture(2)]],
+                          texture2d<float> from [[texture(3)]],
+                          texture2d<float, access::write> out [[texture(4)]],
+                          constant Hybrid &h [[buffer(0)]],
+                          constant float &step [[buffer(1)]],
+                          uint2 at [[thread_position_in_grid]]) {
+    int2 end = int2(int(from.get_width()) - 1, int(from.get_height()) - 1);
+    float2 cell = h.small / float2(out.get_width(), out.get_height()), x = (float2(at) + 0.5) * cell;
+    float patch[25];
+    hybrid_patch(base, x, patch, h);
+    float4 near[9];
+    for (int i = 0; i < 9; i++) near[i] = from.read(uint2(clamp(int2(at) + int2(i % 3 - 1, i / 3 - 1), int2(0), end)));
+    float2 found[2];
+    for (int of_b = 0; of_b < 2; of_b++) {
+        texture2d<float> real = of_b ? luma_b : luma_a;
+        float2 ways[9], mean = 0.0;
+        for (int i = 0; i < 9; i++) ways[i] = of_b ? near[i].zw : near[i].xy, mean += ways[i] / 9.0;
+        float least = 1e9;
+        // Its own, those of the others, their mean, and the eight around its own. Where there is nothing left to find, the first is enough.
+        for (int i = 0; i < 18 && (i == 0 || least > HYBRID_SAME); i++) {
+            float2 v = i == 0 ? ways[4] : i < 9 ? ways[i <= 4 ? i - 1 : i] : mean;
+            if (i > 9) v = ways[4] + step * float2(i < 13 ? -1.0 : i < 15 ? 0.0 : 1.0, i == 10 || i == 13 || i == 15 ? -1.0 : i == 11 || i == 16 ? 0.0 : 1.0);
+            // The whole neighbourhood goes the same way more often than not.
+            else if (i > 0 && length(v - ways[4]) < HYBRID_NEAR) continue;
+            float alone = 0.0;
+            for (int k = 0; k < 9; k++) alone += k == 4 ? 0.0 : min(length(v - ways[k]), 6.0) / 8.0;
+            float cost = hybrid_apart(real, x + v, patch, h, least) + 0.003 * alone;
+            if (cost < least) least = cost, found[of_b] = v;
+        }
+    }
+    out.write(float4(found[0], found[1]), at);
+}
+
+// At half the small size: `ways`, from each place of the image to A (rg) and to B (ba), and `which` of the two makes it, 0 is A.
+// r: how far that one can be believed, because it shows what the base shows. gba: how much brighter and of another colour it is there
+// in the base. Light may change from one frame to the next, and then that of one of them would show as a patch.
 kernel void hybrid_believe(texture2d<float> luma_a [[texture(0)]],
                            texture2d<float> chroma_a [[texture(1)]],
                            texture2d<float> luma_b [[texture(2)]],
@@ -329,38 +553,98 @@ kernel void hybrid_believe(texture2d<float> luma_a [[texture(0)]],
                            texture2d<float> base_chroma [[texture(5)]],
                            texture2d<float> field [[texture(6)]],
                            texture2d<float> hud [[texture(7)]],
-                           texture2d<float, access::write> out [[texture(8)]],
+                           texture2d<float> found [[texture(8)]],
+                           texture2d<float, access::write> out [[texture(9)]],
+                           texture2d<float, access::write> ways [[texture(10)]],
+                           texture2d<float, access::write> which [[texture(11)]],
                            constant Hybrid &h [[buffer(0)]],
                            uint2 at [[thread_position_in_grid]]) {
-    float2 x = float2(at) * 2.0 + 1.0;
-    HybridLooks l = hybrid_looks(field, hud, x, h);
-    // Light that is off over the whole neighbourhood is a wrong place. Off here and there, it is only finer or softer.
-    float off = 0.0, rough = 0.0, light = 0.0, which = hybrid_which(l, h);
+    float2 x = float2(at) * 2.0 + 1.0, u = x / h.small, grid = float2(found.get_width(), found.get_height());
+    float patch[9], mean = 0.0, seen = 0.0;
     for (int i = 0; i < 9; i++) {
-        float2 d = float2(i % 3 - 1, i / 3 - 1) * 1.5;
-        float a = luma_a.sample(hybrid_linear, (l.in_a + d) / h.small).r, b = luma_b.sample(hybrid_linear, (l.in_b + d) / h.small).r;
-        float mean = l.a * a + l.b * b, e = mean - base_luma.sample(hybrid_linear, (x + d) / h.small).r;
-        off += e / 9.0;
-        rough += abs(e) / 9.0;
-        light += (mean - mix(a, b, which)) / 9.0;
+        patch[i] = base_luma.sample(hybrid_linear, (x + float2(i % 3 - 1, i / 3 - 1) * 1.5) / h.small).r;
+        mean += patch[i] / 9.0;
     }
-    float worst = max(smoothstep(0.02, 0.05, abs(off)), smoothstep(0.04, 0.1, rough));
-    float2 a = chroma_a.sample(hybrid_linear, l.in_a / h.small).rg, b = chroma_b.sample(hybrid_linear, l.in_b / h.small).rg;
-    float2 mean = l.a * a + l.b * b, c = abs(mean - base_chroma.sample(hybrid_linear, x / h.small).rg);
-    float4 f = field.sample(hybrid_linear, x / h.small);
+    for (int i = 0; i < 9; i++) seen += abs(patch[i] - mean) / 9.0;
     // Where the motion changes much from one place to the next, what it carries is bent, and in weak texture the light does not tell.
-    float2 g = h.small / float2(field.get_width(), field.get_height());
+    float2 motion = hybrid_flow(field, x, h), g = h.small / float2(field.get_width(), field.get_height());
     float2 across = hybrid_flow(field, x + float2(g.x, 0.0), h) - hybrid_flow(field, x - float2(g.x, 0.0), h);
     float2 down = hybrid_flow(field, x + float2(0.0, g.y), h) - hybrid_flow(field, x - float2(0.0, g.y), h);
-    worst = max(worst, smoothstep(0.5, 1.0, max(length(across) / g.x, length(down) / g.y)));
-    float use = (1.0 - max(worst, smoothstep(0.03, 0.08, max(c.x, c.y)))) * smoothstep(0.1, 0.6, min(f.z, f.w));
-    float2 colour = mean - mix(a, b, which);
-    out.write(float4(use, light, colour.x, colour.y), at);
+    float bent = smoothstep(0.3, 0.8, max(length(across) / g.x, length(down) / g.y));
+    // The way between the four cells around is right within a thing that moves, and at its edge that of one of them.
+    float4 between = found.sample(hybrid_linear, u);
+    float2 corner = floor(u * grid - 0.5), tint = base_chroma.sample(hybrid_linear, u).rg, way[2], colour[2];
+    float light[2], cost[2], wrong[2];
+    for (int of_b = 0; of_b < 2; of_b++) {
+        texture2d<float> real = of_b ? luma_b : luma_a;
+        float least = 1e9, unlike = 0.0;
+        for (int k = 0; k < 6; k++) {
+            float2 v = of_b ? between.zw : between.xy;
+            float more = 0.0;
+            if (k == 1) {
+                v = (of_b ? 1.0 - h.phase : -h.phase) * motion;
+                more = 0.005 + 0.02 * bent;
+            } else if (k > 1) {
+                float4 f = found.sample(hybrid_nearest, (corner + float2((k - 2) & 1, (k - 2) >> 1) + 0.5) / grid);
+                v = of_b ? f.zw : f.xy;
+                more = 0.01;
+            }
+            // Within a thing that moves all of them are the same.
+            if (k > 0 && length(v - (of_b ? between.zw : between.xy)) < HYBRID_NEAR) continue;
+            float2 to = x + v;
+            float e[9], off = 0.0, sum = 0.0;
+            for (int i = 0; i < 9; i++) {
+                e[i] = patch[i] - real.sample(hybrid_linear, (to + float2(i % 3 - 1, i / 3 - 1) * 1.5) / h.small).r;
+                off += e[i] / 9.0;
+            }
+            for (int i = 0; i < 9; i++) sum += abs(e[i] - off) / 9.0;
+            // What is HUD in a real frame did not move from there, and the margin shows nothing.
+            float not_it = hybrid_outside(to, h) ? 1.0 : hud.sample(hybrid_linear, to / h.small).r * smoothstep(0.5, 2.0, length(v));
+            float all = sum + 0.3 * abs(off) + 0.2 * not_it + more;
+            if (all < least) {
+                least = all;
+                way[of_b] = v;
+                light[of_b] = off;
+                unlike = sum + not_it;
+            }
+        }
+        cost[of_b] = least;
+        colour[of_b] = tint - (of_b ? chroma_b : chroma_a).sample(hybrid_linear, (x + way[of_b]) / h.small).rg;
+        // Fine things that are off by a part of a pixel differ, too, the more the more there is to see.
+        wrong[of_b] = max(smoothstep(0.05, 0.125, abs(light[of_b])), smoothstep(1.0, 2.0, unlike / (0.015 + 0.8 * seen)));
+        wrong[of_b] = max(wrong[of_b], smoothstep(0.03, 0.08, max(abs(colour[of_b].x), abs(colour[of_b].y))));
+    }
+    // The nearer frame, unless the other one is more like the base.
+    int near = h.phase > 0.5 ? 1 : 0, far = 1 - near;
+    float other = smoothstep(0.0, 0.01, cost[near] + 0.03 * wrong[near] - 1.3 * (cost[far] + 0.03 * wrong[far]) - 0.004);
+    float of_b = near == 1 ? 1.0 - other : other;
+    int taken = of_b > 0.5 ? 1 : 0;
+    ways.write(float4(way[0], way[1]), at);
+    which.write(float4(of_b), at);
+    out.write(float4(1.0 - wrong[taken], mix(light[0], light[1], of_b), mix(colour[0], colour[1], of_b)), at);
 }
 
-// A border around what is not believed, and a soft way there: a hard one would show as a line.
+// For ways that were found: where one place comes from here and the next one from there, the picture has a cut, and that is not believed.
+kernel void hybrid_whole(texture2d<float> in [[texture(0)]],
+                         texture2d<float> ways [[texture(1)]],
+                         texture2d<float, access::read> which [[texture(2)]],
+                         texture2d<float, access::write> out [[texture(3)]],
+                         uint2 at [[thread_position_in_grid]]) {
+    float2 size = float2(in.get_width(), in.get_height()), u = (float2(at) + 0.5) / size;
+    float2 x = float2(0.75, 0.0) / size, y = float2(0.0, 0.75) / size;
+    float4 across = ways.sample(hybrid_linear, u + x) - ways.sample(hybrid_linear, u - x);
+    float4 down = ways.sample(hybrid_linear, u + y) - ways.sample(hybrid_linear, u - y);
+    float2 jump = max(float2(length(across.xy), length(across.zw)), float2(length(down.xy), length(down.zw)));
+    float4 v = in.sample(hybrid_linear, u);
+    v.r *= 1.0 - smoothstep(1.5, 3.0, mix(jump.x, jump.y, which.read(at).r));
+    out.write(v, at);
+}
+
+// A border around what is not believed, and a soft way there: a hard one would show as a line. `share` of the places around has to be believed
+// for some of it and for all. For ways that were found that is less, because what is wrong there for a pixel or two by itself is noise.
 kernel void hybrid_soften(texture2d<float> in [[texture(0)]],
                           texture2d<float, access::write> out [[texture(1)]],
+                          constant float2 &share [[buffer(0)]],
                           uint2 at [[thread_position_in_grid]]) {
     float2 size = float2(in.get_width(), in.get_height()), u = (float2(at) + 0.5) / size;
     float sum = 0.0, all = 0.0;
@@ -377,7 +661,7 @@ kernel void hybrid_soften(texture2d<float> in [[texture(0)]],
         }
     }
     light = light / max(sum, 0.001);
-    out.write(float4(smoothstep(0.75, 1.0, sum / all), light.x, light.y, light.z), at);
+    out.write(float4(smoothstep(share.x, share.y, sum / all), light.x, light.y, light.z), at);
 }
 
 // Where Apple's engine was given frames with their margin, its picture goes on there, and the real one takes its place.
@@ -402,8 +686,13 @@ static float hybrid_later(float a, float b, constant Hybrid &h) {
 }
 
 // The base at a place of the image, as sharp as the real frames around it: enlarged as it is, it would be softer. Only what is
-// wider than a pixel is made stronger, because the interpolation leaves a fine mesh at the edges of quick things.
-static float hybrid_base(texture2d<float> in, float2 p, float2 size) {
+// wider than a pixel is made stronger, because the interpolation leaves a fine mesh at the edges of quick things. What is picture
+// ends at `first` and `last`. The filter reaches two pixels further, where the bars of a film would darken it, so along that edge
+// a smaller one stands in.
+static float hybrid_base(texture2d<float> in, float2 p, float2 size, float2 first, float2 last) {
+    if (any(p < first + 2.0) || any(p > last - 2.0)) {
+        return in.sample(hybrid_linear, clamp(p, first + 0.5, last - 0.5) / size).r;
+    }
     float close = 0.0, wide = 0.0;
     for (int i = 0; i < 4; i++) {
         float2 d = float2(i & 1 ? 0.5 : -0.5, i >> 1 ? 0.5 : -0.5);
@@ -421,16 +710,17 @@ kernel void hybrid_compose(texture2d<float> luma_a [[texture(0)]],
                            texture2d<float> chroma_b [[texture(3)]],
                            texture2d<float> base_luma [[texture(4)]],
                            texture2d<float> base_chroma [[texture(5)]],
-                           texture2d<float> field [[texture(6)]],
-                           texture2d<float> trust [[texture(7)]],
-                           texture2d<float> hud [[texture(8)]],
-                           texture2d<float, access::write> luma [[texture(9)]],
-                           texture2d<float, access::write> chroma [[texture(10)]],
+                           texture2d<float> trust [[texture(6)]],
+                           texture2d<float> hud [[texture(7)]],
+                           texture2d<float> ways [[texture(8)]],
+                           texture2d<float> from_which [[texture(9)]],
+                           texture2d<float, access::write> luma [[texture(10)]],
+                           texture2d<float, access::write> chroma [[texture(11)]],
                            constant Hybrid &h [[buffer(0)]],
                            uint2 at [[thread_position_in_grid]]) {
     float2 middle = float2(at) * 2.0 + 1.0 - h.from, u = middle / h.size;
     float2 x = u * h.small, up = h.size / h.small;
-    bool inside = all(middle > 0.0) && all(middle < h.size), late = h.phase > 0.5;
+    bool inside = !hybrid_outside(x, h), late = h.phase > 0.5;
     float still = inside ? hud.sample(hybrid_linear, u).r : 1.0;
     // What stands still is known at half the small size. Beside such a place, a pixel that both frames show alike is part of it.
     float beside = still;
@@ -439,10 +729,11 @@ kernel void hybrid_compose(texture2d<float> luma_a [[texture(0)]],
     }
     float4 believed = inside ? trust.sample(hybrid_linear, u) : float4(0.0);
     float use = believed.r;
-    HybridLooks l = hybrid_looks(field, hud, x, h);
-    float which = hybrid_which(l, h);
+    float4 way = ways.sample(hybrid_linear, u);
+    float which = from_which.sample(hybrid_linear, u).r;
     // The filter looks two pixels around, and must not see the margin.
-    float2 in_a = h.from + clamp(l.in_a * up, 2.0, h.size - 2.0), in_b = h.from + clamp(l.in_b * up, 2.0, h.size - 2.0);
+    float2 first = h.first * up + 2.0, last = h.last * up - 2.0;
+    float2 in_a = h.from + clamp((x + way.xy) * up, first, last), in_b = h.from + clamp((x + way.zw) * up, first, last);
     float2 a = chroma_a.read(at).rg, b = chroma_b.read(at).rg, c = base_chroma.sample(hybrid_linear, clamp(x, 3.0, h.small - 3.0) / h.small).rg;
     float2 real = mix(chroma_a.sample(hybrid_linear, in_a / h.full).rg, chroma_b.sample(hybrid_linear, in_b / h.full).rg, which) + believed.ba;
     float of_b = 0.0;
@@ -453,10 +744,10 @@ kernel void hybrid_compose(texture2d<float> luma_a [[texture(0)]],
         float same = max(still, beside * (1.0 - smoothstep(0.012, 0.03, abs(a - b))));
         if (same < 1.0) {
             float2 d = float2(i & 1 ? 0.5 : -0.5, i >> 1 ? 0.5 : -0.5);
-            float made = use < 1.0 ? hybrid_base(base_luma, (middle + d) / up, h.small) : 0.0;
+            float made = use < 1.0 ? hybrid_base(base_luma, (middle + d) / up, h.small, h.first, h.last) : 0.0;
             if (use > 0.0) {
-                float from_a = which < 1.0 ? hybrid_cubic(luma_a, in_a + d, h.full, HYBRID_SHARP) : 0.0;
-                float from_b = which > 0.0 ? hybrid_cubic(luma_b, in_b + d, h.full, HYBRID_SHARP) : 0.0;
+                float from_a = which < 1.0 ? hybrid_cubic(luma_a, in_a + d, h.full, h.sharp) : 0.0;
+                float from_b = which > 0.0 ? hybrid_cubic(luma_b, in_b + d, h.full, h.sharp) : 0.0;
                 made = mix(made, mix(from_a, from_b, which) + believed.g, use);
             }
             v = mix(made, v, same);
@@ -467,47 +758,122 @@ kernel void hybrid_compose(texture2d<float> luma_a [[texture(0)]],
     chroma.write(float4(c, 0.0, 0.0), at);
 }
 
-// What two carried frames say about a place. If both show it and still differ, the motion is wrong for one of them, and their
-// mean would show both: a ghost. What the place looked like without any motion, `rest`, then tells which one it is.
-static float hybrid_agreed(float a, float b, float rest, HybridLooks l, float both) {
-    float doubt = both * smoothstep(0.04, 0.1, abs(a - b));
-    return mix(l.a * a + l.b * b, clamp(rest, min(a, b), max(a, b)), doubt);
+// The same without an image of Apple's: r is how far the carried frames can be believed because they look alike, at half the small size.
+// Their light may differ, because it changes. gba: how much brighter and of another colour both together are than the one that is taken.
+// `stays`: whether a place is rather as it was than moved with the picture around it, such as text that nobody knows yet.
+kernel void hybrid_agree(texture2d<float> luma_a [[texture(0)]],
+                         texture2d<float> chroma_a [[texture(1)]],
+                         texture2d<float> luma_b [[texture(2)]],
+                         texture2d<float> chroma_b [[texture(3)]],
+                         texture2d<float> field [[texture(4)]],
+                         texture2d<float> hud [[texture(5)]],
+                         texture2d<float> coarse [[texture(6)]],
+                         texture2d<float, access::write> out [[texture(7)]],
+                         texture2d<float, access::write> stays [[texture(8)]],
+                         constant Hybrid &h [[buffer(0)]],
+                         uint2 at [[thread_position_in_grid]]) {
+    float2 x = float2(at) * 2.0 + 1.0;
+    HybridLooks l = hybrid_looks(field, hud, x, h);
+    float which = hybrid_which(l, h), off = 0.0, lit = 0.0, wide = 0.0, light = 0.0, e[9], rest[9], whole[9];
+    // Where both would be if the place went along with the picture around it.
+    float2 c = coarse.sample(hybrid_linear, x / h.small).rg;
+    float2 from_a = clamp(x - h.phase * c, h.first + 1.0, h.last - 1.0), from_b = clamp(x + (1.0 - h.phase) * c, h.first + 1.0, h.last - 1.0);
+    for (int i = 0; i < 9; i++) {
+        float2 d = float2(i % 3 - 1, i / 3 - 1) * 1.5;
+        float a = luma_a.sample(hybrid_linear, (l.in_a + d) / h.small).r, b = luma_b.sample(hybrid_linear, (l.in_b + d) / h.small).r;
+        e[i] = a - b;
+        rest[i] = luma_a.sample(hybrid_linear, (x + d) / h.small).r - luma_b.sample(hybrid_linear, (x + d) / h.small).r;
+        whole[i] = luma_a.sample(hybrid_linear, (from_a + d) / h.small).r - luma_b.sample(hybrid_linear, (from_b + d) / h.small).r;
+        off += e[i] / 9.0;
+        lit += rest[i] / 9.0;
+        wide += whole[i] / 9.0;
+        light += (l.a * a + l.b * b - mix(a, b, which)) / 9.0;
+    }
+    float rough = 0.0, unmoved = 0.0, moved = abs(wide);
+    for (int i = 0; i < 9; i++) {
+        rough += abs(e[i] - off) / 9.0;
+        unmoved += abs(rest[i] - lit) / 9.0;
+        moved += abs(whole[i] - wide) / 9.0;
+    }
+    float stood = unmoved + abs(lit), hidden = max(hud.sample(hybrid_linear, from_a / h.small).r, hud.sample(hybrid_linear, from_b / h.small).r);
+    // The HUD differs from what it hides, that says nothing.
+    stays.write(float4(smoothstep(0.3, 0.6, (moved - stood) / (moved + stood + 0.004)) * (1.0 - hidden)), at);
+    // Fine things that are off by half a pixel differ, too, but far less than they would if they had not been carried.
+    float wrong = smoothstep(0.02, 0.06, rough) * smoothstep(0.35, 0.75, rough / (unmoved + 0.002));
+    float2 a = chroma_a.sample(hybrid_linear, l.in_a / h.small).rg, b = chroma_b.sample(hybrid_linear, l.in_b / h.small).rg, tint = abs(a - b);
+    float4 f = field.sample(hybrid_linear, x / h.small);
+    // Only what both show can be compared. A place that the HUD hides in one of them is seen in the other.
+    float hud_a = hud.sample(hybrid_linear, l.in_a / h.small).r, hud_b = hud.sample(hybrid_linear, l.in_b / h.small).r;
+    float both = smoothstep(0.1, 0.6, min(f.z, f.w)) * (1.0 - max(hud_a, hud_b));
+    float worst = both * max(max(smoothstep(0.03, 0.08, abs(off)), wrong), smoothstep(0.03, 0.08, max(tint.x, tint.y)));
+    float2 g = h.small / float2(field.get_width(), field.get_height());
+    float2 across = hybrid_flow(field, x + float2(g.x, 0.0), h) - hybrid_flow(field, x - float2(g.x, 0.0), h);
+    float2 down = hybrid_flow(field, x + float2(0.0, g.y), h) - hybrid_flow(field, x - float2(0.0, g.y), h);
+    worst = max(worst, smoothstep(0.5, 1.0, max(length(across) / g.x, length(down) / g.y)));
+    float use = (1.0 - worst) * smoothstep(0.1, 0.6, max(f.z, f.w)) * (1.0 - min(hud_a, hud_b));
+    float2 colour = l.a * a + l.b * b - mix(a, b, which);
+    out.write(float4(use, light, colour.x, colour.y), at);
 }
 
-// The image without Apple's: the real frames themselves, carried to this time. For pairs that are too short to wait for an
-// image. Motion between them is short, too, and so are its errors.
+// The image without Apple's: a real frame itself, carried to this time. For pairs that are too short to wait for an image, and for images
+// that are near a real frame. Where the two do not agree the motion is wrong, and the nearer one goes along with the picture around it: that
+// is off by a little for one refresh, but neither torn nor soft. If that leads behind the HUD, the other one does, or else the place stays.
 kernel void hybrid_carried(texture2d<float> luma_a [[texture(0)]],
                            texture2d<float> chroma_a [[texture(1)]],
                            texture2d<float> luma_b [[texture(2)]],
                            texture2d<float> chroma_b [[texture(3)]],
                            texture2d<float> field [[texture(4)]],
-                           texture2d<float> hud [[texture(5)]],
-                           texture2d<float, access::write> luma [[texture(6)]],
-                           texture2d<float, access::write> chroma [[texture(7)]],
+                           texture2d<float> trust [[texture(5)]],
+                           texture2d<float> hud [[texture(6)]],
+                           texture2d<float> coarse [[texture(7)]],
+                           texture2d<float> stays [[texture(8)]],
+                           texture2d<float, access::write> luma [[texture(9)]],
+                           texture2d<float, access::write> chroma [[texture(10)]],
                            constant Hybrid &h [[buffer(0)]],
                            uint2 at [[thread_position_in_grid]]) {
-    float2 middle = float2(at) * 2.0 + 1.0 - h.from, u = middle / h.size, up = h.size / h.small;
-    bool inside = all(middle > 0.0) && all(middle < h.size);
+    float2 middle = float2(at) * 2.0 + 1.0 - h.from, u = middle / h.size;
+    float2 x = u * h.small, up = h.size / h.small;
+    bool inside = !hybrid_outside(x, h), late = h.phase > 0.5;
     float still = inside ? hud.sample(hybrid_linear, u).r : 1.0;
-    HybridLooks l = hybrid_looks(field, hud, u * h.small, h);
+    float4 believed = inside ? trust.sample(hybrid_linear, u) : float4(0.0);
+    float use = believed.r;
+    HybridLooks l = hybrid_looks(field, hud, x, h);
+    float which = hybrid_which(l, h);
     // The filter looks two pixels around, and must not see the margin.
-    float2 in_a = h.from + clamp(l.in_a * up, 2.0, h.size - 2.0), in_b = h.from + clamp(l.in_b * up, 2.0, h.size - 2.0);
-    bool late = h.phase > 0.5;
+    float2 first = h.first * up + 2.0, last = h.last * up - 2.0;
+    float2 in_a = h.from + clamp(l.in_a * up, first, last), in_b = h.from + clamp(l.in_b * up, first, last);
+    float2 along = coarse.sample(hybrid_linear, u).rg, to_a = x - h.phase * along, to_b = x + (1.0 - h.phase) * along;
+    float hud_a = hud.sample(hybrid_linear, to_a / h.small).r, hud_b = hud.sample(hybrid_linear, to_b / h.small).r;
+    float from_late = late ? 1.0 - smoothstep(0.1, 0.6, hud_b) : smoothstep(0.1, 0.6, hud_a);
+    float stay = inside ? max(stays.sample(hybrid_linear, u).r, smoothstep(0.1, 0.6, min(hud_a, hud_b))) : 1.0;
+    to_a = h.from + clamp(to_a * up, first, last);
+    to_b = h.from + clamp(to_b * up, first, last);
     float2 a = chroma_a.read(at).rg, b = chroma_b.read(at).rg;
-    float2 f = field.sample(hybrid_linear, u).zw;
-    float both = smoothstep(0.1, 0.6, min(f.x, f.y));
-    float2 ca = chroma_a.sample(hybrid_linear, in_a / h.full).rg, cb = chroma_b.sample(hybrid_linear, in_b / h.full).rg, rest = mix(a, b, h.phase);
-    float2 c = float2(hybrid_agreed(ca.x, cb.x, rest.x, l, both), hybrid_agreed(ca.y, cb.y, rest.y, l, both));
-    c = mix(late ? b : a, mix(c, rest, still), h.strength);
-    chroma.write(float4(c, 0.0, 0.0), at);
+    float2 real = mix(chroma_a.sample(hybrid_linear, in_a / h.full).rg, chroma_b.sample(hybrid_linear, in_b / h.full).rg, which) + believed.ba;
+    float of_b = 0.0;
     for (uint i = 0; i < 4; i++) {
         uint2 p = at * 2 + uint2(i & 1, i >> 1);
-        float a = luma_a.read(p).r, b = luma_b.read(p).r, v = mix(a, b, h.phase);
+        float a = luma_a.read(p).r, b = luma_b.read(p).r, later = hybrid_later(a, b, h), v = mix(a, b, later);
+        of_b += later / 4.0;
         if (still < 1.0) {
             float2 d = float2(i & 1 ? 0.5 : -0.5, i >> 1 ? 0.5 : -0.5);
-            float made = hybrid_agreed(hybrid_cubic(luma_a, in_a + d, h.full, HYBRID_SHARP), hybrid_cubic(luma_b, in_b + d, h.full, HYBRID_SHARP), v, l, both);
+            float made = late ? b : a;
+            if (use < 1.0 && stay < 1.0) {
+                float from_a = from_late < 1.0 ? hybrid_cubic(luma_a, to_a + d, h.full, h.sharp) : 0.0;
+                float from_b = from_late > 0.0 ? hybrid_cubic(luma_b, to_b + d, h.full, h.sharp) : 0.0;
+                made = mix(mix(from_a, from_b, from_late), made, stay);
+            }
+            if (use > 0.0) {
+                float from_a = which < 1.0 ? hybrid_cubic(luma_a, in_a + d, h.full, h.sharp) : 0.0;
+                float from_b = which > 0.0 ? hybrid_cubic(luma_b, in_b + d, h.full, h.sharp) : 0.0;
+                made = mix(made, mix(from_a, from_b, which) + believed.g, use);
+            }
             v = mix(made, v, still);
         }
         luma.write(mix(late ? b : a, v, h.strength), p);
     }
+    float2 made = mix(chroma_a.sample(hybrid_linear, to_a / h.full).rg, chroma_b.sample(hybrid_linear, to_b / h.full).rg, from_late);
+    made = mix(made, late ? b : a, stay);
+    float2 c = mix(late ? b : a, mix(mix(made, real, use), mix(a, b, of_b), still), h.strength);
+    chroma.write(float4(c, 0.0, 0.0), at);
 }

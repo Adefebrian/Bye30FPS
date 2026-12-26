@@ -1,9 +1,10 @@
 //! The driver with a simulated card, on simulated time.
 
 use b30_core::cadence::Change;
+use objc2_core_foundation::Type;
 
 use super::*;
-use crate::capture::FrameSink;
+use crate::capture::{Eyes, FrameSink};
 use crate::change::FrameSample;
 use crate::frame::{Frame, FramePool};
 
@@ -30,6 +31,8 @@ struct World {
     refused: Vec<CaptureMode>,
     /// Modes in which it sends nothing but black.
     dark: Vec<CaptureMode>,
+    /// Modes with real pictures, which are looked at as those of a real card.
+    shows: Vec<(CaptureMode, Frame)>,
     /// Modes that begin with so much black after every opening, at half the rate.
     dark_ms: Vec<(CaptureMode, u64)>,
     /// Modes with frames in another size.
@@ -38,6 +41,8 @@ struct World {
     bad_days: Vec<(CaptureMode, usize, f64)>,
     /// Modes that keep their rate for so long after every opening, and what they deliver then.
     tired_after_ms: Vec<(CaptureMode, u64, f64)>,
+    /// Modes in which one frame in ten is 12 ms late. None is missing.
+    uneven: Vec<CaptureMode>,
     /// Modes in which it damages one in so many frames.
     damages: Vec<(CaptureMode, u64)>,
     /// From when to when it sends nothing, whatever is done.
@@ -62,6 +67,7 @@ struct Running {
     id: String,
     mode: CaptureMode,
     on_frame: OnFrame,
+    eyes: Eyes,
     frames: u64,
     since_ms: u64,
     /// How often this mode was opened, with this time.
@@ -125,9 +131,20 @@ impl Fake {
             if let Some((_, ms, slow)) = tired {
                 due -= age.saturating_sub(*ms) as f64 * (fps - slow) / 1000.0;
             }
-            let due = due as u64;
+            let mut due = due as u64;
+            if w.uneven.contains(&running.mode) && due.is_multiple_of(10) {
+                let before = age.saturating_sub(12) as f64 * fps / 1000.0;
+                due = (before as u64).max(due.saturating_sub(1));
+            }
             if due > running.frames {
                 running.frames = due;
+                if let Some((_, picture)) = w.shows.iter().find(|(m, _)| *m == running.mode) {
+                    let buffer = picture.pixel_buffer().retain();
+                    let frame = Frame::from_pixel_buffer(buffer, now * MS, now * MS).unwrap();
+                    let (frame, sample) = running.eyes.see(frame).unwrap();
+                    (running.on_frame)(frame, &sample);
+                    return;
+                }
                 let black = black || w.dark.contains(&running.mode) || age < dark_ms;
                 let other = w.other_size.iter().find(|(m, _)| *m == running.mode);
                 let own = (running.mode.width, running.mode.height);
@@ -195,6 +212,7 @@ impl Hardware for Fake {
                 id: id.to_owned(),
                 mode: *mode,
                 on_frame,
+                eyes: Eyes::new(mode),
                 frames: 0,
                 since_ms: w.now_ms + w.slow_start_ms.1,
                 openings,
@@ -1000,6 +1018,55 @@ fn a_mode_that_is_always_black_is_left() {
     }
 }
 
+/// A picture that is `ground` all over, and brighter by `light` in a corner.
+fn picture(m: CaptureMode, ground: u8, light: u8) -> Frame {
+    let (w, h) = (m.width as usize, m.height as usize);
+    let mut bytes = vec![ground; w * h];
+    for line in bytes.chunks_exact_mut(w).take(h / 8) {
+        line[..w / 8].fill(ground + light);
+    }
+    bytes.resize(w * h * 3 / 2, 128);
+    Frame::from_nv12(m.width, m.height, &bytes, 0, 0).unwrap()
+}
+
+/// With the levels of the UHC08, whose black in MJPEG is 30, and with those of a card that does it right.
+#[test]
+fn in_a_compressed_mode_black_is_told_from_a_dark_game() {
+    let [large, small] = [best(), safe()].map(|m| CaptureMode {
+        compressed: true,
+        ..m
+    });
+    for black in [30, 16] {
+        let world = |picture_of_large| World {
+            devices: vec![DeviceInfo {
+                modes: vec![large, small],
+                ..card()
+            }],
+            shows: vec![
+                (large, picture_of_large),
+                (small, picture(small, black, 20)),
+            ],
+            ..Default::default()
+        };
+        // It has a dark game in one mode and nothing in the other.
+        let mut rig = Rig::new(world(picture(large, black, 0)), SourceConfig::default());
+        rig.run(20_000);
+        let status = &rig.driver.status;
+        assert_eq!((status.state, status.mode), (Live, Some(small)), "{black}");
+        let had = |mode| {
+            let trial = status.trials.iter().find(|t| t.result.mode == mode);
+            trial.map(|t| t.picture)
+        };
+        assert_eq!((had(large), had(small)), (Some(false), Some(true)));
+        // It has the dark game in both.
+        let mut rig = Rig::new(world(picture(large, black, 20)), SourceConfig::default());
+        rig.run(10_000);
+        let status = &rig.driver.status;
+        assert_eq!((status.state, status.mode), (Live, Some(large)), "{black}");
+        assert_eq!(rig.opened(), [large, large], "tried, and then used");
+    }
+}
+
 /// The UHC08 did this: its uncompressed modes were only black for the time of a trial, and a compressed mode with an
 /// uneven rate won.
 #[test]
@@ -1051,6 +1118,53 @@ fn a_console_that_is_off_for_minutes_keeps_the_known_mode() {
             assert_eq!(status.tested, known().tested);
             assert!(openings(&rig) <= 2);
         }
+    }
+}
+
+/// The card sends black for as long as the console is off, on time, so the mode works.
+#[test]
+fn black_from_a_console_that_starts_within_a_minute_costs_no_other_mode() {
+    for off_ms in (1_000..=55_000).step_by(3_000) {
+        let mut rig = Rig::new(large_card(), wants(None, &[large()]));
+        rig.world.with(|w| w.black = true);
+        rig.run(off_ms);
+        rig.world.with(|w| w.black = false);
+        rig.run(20_000);
+        let status = &rig.driver.status;
+        assert_eq!((status.state, status.mode), (Live, Some(large())));
+        assert!(rig.opened().iter().all(|m| *m == large()), "{off_ms} ms");
+    }
+}
+
+/// Between the logo and the home screen there is nothing for some seconds.
+#[test]
+fn black_right_after_the_return_to_a_known_mode_is_no_reason_to_try_all() {
+    for black_ms in [2_000, 3_500, 4_500, 6_000] {
+        let mut rig = Rig::new(large_card(), wants(None, &[large()]));
+        rig.world.with(|w| w.black = true);
+        rig.run(30_000);
+        while rig.driver.status.mode == Some(large()) {
+            rig.run(250);
+        }
+        rig.opened();
+        rig.world.with(|w| w.black = false);
+        // Black from its very first frame on.
+        while rig.driver.status.mode != Some(large()) {
+            rig.run(250);
+            rig.driver.poll();
+        }
+        rig.world.with(|w| w.black = true);
+        rig.run(black_ms);
+        rig.world.with(|w| w.black = false);
+        rig.run(30_000);
+        let status = &rig.driver.status;
+        assert_eq!((status.state, status.mode), (Live, Some(large())));
+        assert_eq!(tested(&rig), [large()]);
+        let opened = rig.opened();
+        assert!(
+            opened.len() <= 2 && opened.iter().all(|m| *m == large()),
+            "{black_ms} ms: {opened:?}"
+        );
     }
 }
 
@@ -1331,6 +1445,30 @@ fn the_wanted_mode_is_tried_again_at_the_next_start() {
     let half = compressed(2560, 1440);
     let (opened, _) = after(large_card(), wants(QHD, &[half]));
     assert_eq!(opened, [half]);
+}
+
+/// "4K 60" was 1080p for the user, and nothing said so: during the trial some frames had come late, as they do while a Mac is
+/// busy, and 1080p was saved for it.
+#[test]
+fn the_wanted_size_is_not_given_up_for_frames_that_come_unevenly() {
+    let uneven = || {
+        let mut world = large_card();
+        world.uneven = vec![large()];
+        world
+    };
+    for saved in [vec![], vec![safe()]] {
+        let mut rig = Rig::new(uneven(), wants(UHD, &saved));
+        rig.run(10_000);
+        assert_eq!(rig.state(), Live);
+        assert_eq!(rig.driver.status.mode, Some(large()), "{saved:?}");
+        assert_eq!(tested(&rig), [large()], "{saved:?}");
+    }
+    // Who wants nothing in particular gets what is steady.
+    let mut world = large_card();
+    world.uneven = vec![best()];
+    let mut rig = Rig::new(world, wants(None, &[]));
+    rig.run(12_000);
+    assert_eq!(rig.driver.status.mode, Some(safe()));
 }
 
 #[test]

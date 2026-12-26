@@ -1,5 +1,6 @@
 //! One video frame in GPU memory, and the pool that output frames come from.
 
+use std::arch::aarch64::*;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
@@ -8,6 +9,7 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_video::*;
+use objc2_io_surface::IOSurfaceRef;
 use objc2_metal::{MTLPixelFormat, MTLTexture};
 
 use crate::MediaError;
@@ -451,6 +453,151 @@ fn nv12_len(w: u32, h: u32) -> usize {
     w as usize * h as usize * 3 / 2
 }
 
+/// Bytes that are read at a time, see [`Block`].
+pub(crate) const BLOCK: usize = 64;
+
+/// 64 bytes of a line in the registers of the processor.
+///
+/// The memory of a captured picture may be such that the processor does not cache it. Then each instruction that reads goes to
+/// memory for itself, whether it wants one byte or 64, so one is used for all of them. How long that takes depends on how many
+/// the processor waits for at once, and that on how little there is to do in between. So what is taken from a block takes a
+/// few instructions too. In cached memory it is as good as any other way.
+#[derive(Clone, Copy)]
+pub(crate) struct Block(uint8x16x4_t);
+
+impl Block {
+    #[inline(always)]
+    pub(crate) fn read(from: &[u8; BLOCK]) -> Block {
+        let (a, b, c, d): (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t);
+        // The instruction itself, because the compiler makes many small ones of `vld1q_u8_x4` when some of the bytes are not
+        // used.
+        // SAFETY: it reads exactly the bytes of `from`.
+        unsafe {
+            std::arch::asm!(
+                "ld1 {{v0.16b, v1.16b, v2.16b, v3.16b}}, [{from}]",
+                from = in(reg) from.as_ptr(),
+                out("v0") a, out("v1") b, out("v2") c, out("v3") d,
+                options(pure, readonly, nostack, preserves_flags),
+            );
+        }
+        Block(uint8x16x4_t(a, b, c, d))
+    }
+
+    #[inline(always)]
+    fn write(self, to: &mut [u8; BLOCK]) {
+        // SAFETY: it writes exactly the bytes of `to`.
+        unsafe { vst1q_u8_x4(to.as_mut_ptr(), self.0) }
+    }
+
+    /// The bytes 4, 12, 20 and so on, and their mean.
+    #[inline(always)]
+    pub(crate) fn every_eighth(self) -> ([u8; 8], u8) {
+        const AT: [u8; 8] = [4, 12, 20, 28, 36, 44, 52, 60];
+        let mut bytes = [0; 8];
+        // SAFETY: plain arithmetic, and reads and writes of the arrays' own bytes.
+        let sum = unsafe {
+            let eight = vqtbl4_u8(self.0, vld1_u8(AT.as_ptr()));
+            vst1_u8(bytes.as_mut_ptr(), eight);
+            vaddlv_u8(eight)
+        };
+        (bytes, (sum / 8) as u8)
+    }
+
+    /// The means of Cb and Cr in a block of chroma, from every second eight bytes: sixteen pairs.
+    #[inline(always)]
+    pub(crate) fn colour(self) -> [u8; 2] {
+        const BLUE: [u8; 16] = [0, 2, 4, 6, 16, 18, 20, 22, 32, 34, 36, 38, 48, 50, 52, 54];
+        const RED: [u8; 16] = [1, 3, 5, 7, 17, 19, 21, 23, 33, 35, 37, 39, 49, 51, 53, 55];
+        [BLUE, RED].map(|at| {
+            // SAFETY: plain arithmetic, and a read of the array's own bytes.
+            let sum = unsafe { vaddlvq_u8(vqtbl4q_u8(self.0, vld1q_u8(at.as_ptr()))) };
+            (sum / 16) as u8
+        })
+    }
+}
+
+/// Copies a line of a picture, block by block. Both have the same length.
+pub(crate) fn copy_line(from: &[u8], to: &mut [u8]) {
+    let (blocks, rest) = from.as_chunks::<BLOCK>();
+    let (whole, end) = to.as_chunks_mut::<BLOCK>();
+    for (from, to) in blocks.iter().zip(whole) {
+        Block::read(from).write(to);
+    }
+    for (from, to) in rest.iter().zip(end) {
+        *to = *from;
+    }
+}
+
+/// One plane of a locked picture, to be read.
+pub(crate) struct Plane<'a> {
+    first: *const u8,
+    stride: usize,
+    /// Bytes in a line, and lines.
+    size: (usize, usize),
+    _lock: std::marker::PhantomData<&'a ()>,
+}
+
+impl<'a> Plane<'a> {
+    /// Line `y`, which must exist.
+    pub(crate) fn line(&self, y: usize) -> &'a [u8] {
+        let (w, h) = self.size;
+        assert!(y < h);
+        // SAFETY: the plane has this line, and it holds `w` bytes, see `Lock::plane`. The buffer stays locked while the slice
+        // is in use, and a captured frame is not written to.
+        unsafe { std::slice::from_raw_parts(self.first.add(y * self.stride), w) }
+    }
+}
+
+/// Keeps the memory of the last few pictures mapped.
+///
+/// The pictures of a device are in the memory of another process, and it fills the same few again and again. When nothing here
+/// refers to one any more, macOS takes it out of this process, and the next picture in it costs a page fault for each 16 kB
+/// that is looked at: 591 at 4K, which takes longer than the look itself.
+///
+/// This holds a reference only. The device counts who uses a picture apart from that, so it still gets all of them back.
+#[derive(Default)]
+pub(crate) struct Mapped {
+    /// With the number of the picture that came in it last.
+    surfaces: Vec<(CFRetained<IOSurfaceRef>, u64)>,
+    pictures: u64,
+}
+
+// SAFETY: IOSurfaces have atomic reference counts and may be used from any thread, and here they are only retained and released.
+unsafe impl Send for Mapped {}
+
+impl Mapped {
+    /// A second at 60 fps. What no picture came in for so long is not in turn any more.
+    const GONE: u64 = 60;
+    /// More than any device has in turn.
+    const MOST: usize = 16;
+
+    pub(crate) fn keep(&mut self, buffer: &CVPixelBuffer) {
+        self.pictures += 1;
+        let Some(surface) = CVPixelBufferGetIOSurface(Some(buffer)) else {
+            return;
+        };
+        let known = self
+            .surfaces
+            .iter_mut()
+            .find(|(known, _)| *known == surface);
+        match known {
+            Some((_, last)) => *last = self.pictures,
+            None => {
+                if self.surfaces.len() == Self::MOST {
+                    self.surfaces.clear();
+                }
+                self.surfaces.push((surface, self.pictures));
+            }
+        }
+        let now = self.pictures;
+        self.surfaces.retain(|(_, last)| now - last < Self::GONE);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.surfaces.clear();
+    }
+}
+
 /// Keeps a pixel buffer mapped for the CPU.
 pub(crate) struct Lock<'a> {
     buffer: &'a CVPixelBuffer,
@@ -471,6 +618,21 @@ impl<'a> Lock<'a> {
             });
         }
         Ok(Self { buffer, flags })
+    }
+
+    /// Luma is plane 0 and chroma plane 1. In `420v` the lines of both have as many bytes as the picture has pixels across.
+    pub(crate) fn plane(&self, plane: usize) -> Result<Plane<'_>, MediaError> {
+        let stride = CVPixelBufferGetBytesPerRowOfPlane(self.buffer, plane);
+        let size = (
+            CVPixelBufferGetWidth(self.buffer).min(stride),
+            CVPixelBufferGetHeightOfPlane(self.buffer, plane),
+        );
+        Ok(Plane {
+            first: self.row(plane, 0)?,
+            stride,
+            size,
+            _lock: std::marker::PhantomData,
+        })
     }
 
     /// Start of row `y`, which must exist in `plane`.
@@ -517,5 +679,49 @@ mod tests {
         let next = pool.frame(0, 0).unwrap();
         grey().with_levels(Levels::Video).copy_tags(&next);
         assert_eq!(next.levels(), Levels::Video);
+    }
+
+    #[test]
+    fn what_is_kept_mapped_goes_back_to_its_pool() {
+        let pool = FramePool::new(64, 64).unwrap();
+        let mut mapped = Mapped::default();
+        let mut ids = Vec::new();
+        for _ in 0..10 {
+            let frame = pool.frame(0, 0).unwrap();
+            mapped.keep(frame.pixel_buffer());
+            let surface = CVPixelBufferGetIOSurface(Some(frame.pixel_buffer())).unwrap();
+            ids.push(surface.id());
+            drop(frame);
+            assert!(!surface.is_in_use());
+        }
+        assert!(ids.iter().all(|id| *id == ids[0]), "{ids:?}");
+        assert_eq!(mapped.surfaces.len(), 1);
+        // Other memory takes its turn, as after a change of mode, and the old is let go of.
+        let others = [(); 3].map(|()| Frame::from_nv12(64, 64, &[100; 6144], 0, 0).unwrap());
+        for i in 0..Mapped::GONE as usize {
+            mapped.keep(others[i % 3].pixel_buffer());
+        }
+        assert_eq!(mapped.surfaces.len(), 3);
+    }
+
+    /// However a device hands them out.
+    #[test]
+    fn memory_that_never_comes_again_is_not_collected() {
+        let mut mapped = Mapped::default();
+        for _ in 0..100 {
+            let frame = Frame::from_nv12(64, 64, &[100; 6144], 0, 0).unwrap();
+            mapped.keep(frame.pixel_buffer());
+            assert!(mapped.surfaces.len() <= Mapped::MOST);
+        }
+    }
+
+    #[test]
+    fn a_line_is_copied_whole() {
+        for length in [0, 1, 63, 64, 65, 1000, 3840] {
+            let from: Vec<u8> = (0..length).map(|i| (i * 7 % 251) as u8).collect();
+            let mut to = vec![0; length];
+            copy_line(&from, &mut to);
+            assert_eq!(from, to);
+        }
     }
 }

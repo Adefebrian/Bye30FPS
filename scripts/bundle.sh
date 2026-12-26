@@ -6,6 +6,8 @@ cd "$(dirname "$0")/.."
 
 app=dist/Bye30FPS.app
 export MACOSX_DEPLOYMENT_TARGET=26.0
+# Without this the paths of this Mac, with the name of its user, are in every copy of the app.
+export RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$PWD=/bye30fps"
 # With arguments for cargo, such as `--features measure` for --record and --act.
 cargo build --release -p b30-app "$@"
 
@@ -33,8 +35,12 @@ sign() {
     return 1
 }
 
-identity=$(security find-identity -v -p codesigning | awk '$1 == "1)" { print $2 }')
-if [[ -n "$identity" ]] && sign "$identity"; then
+# IDENTITY=- signs without a name. A certificate carries the name and the e-mail address of its owner.
+identity=${IDENTITY:-$(security find-identity -v -p codesigning | awk '$1 == "1)" { print $2 }')}
+if [[ "$identity" == - ]]; then
+    sign -
+    echo "signed without a name"
+elif [[ -n "$identity" ]] && sign "$identity"; then
     echo "signed with the first identity in the keychain"
 else
     sign -

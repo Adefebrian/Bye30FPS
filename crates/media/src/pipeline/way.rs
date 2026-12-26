@@ -58,7 +58,7 @@ impl Way {
 ///
 /// It is worth it. With two at most, one that macOS takes a refresh late leaves no room for the next. That is a gap,
 /// and with gaps macOS takes a refresh longer for each image, so there is never room for all: 60 to 80 images per second
-/// of 120. With three there were 119, and each was seen a refresh sooner (measured in December 2026).
+/// of 120. With three there were 119, and each was seen a refresh sooner (December 2026).
 pub(crate) const MAX_ON_THE_WAY: usize = 3;
 /// If the screen does not keep up all the same, a third image would only be later.
 pub(crate) const FEWER_ON_THE_WAY: usize = 2;

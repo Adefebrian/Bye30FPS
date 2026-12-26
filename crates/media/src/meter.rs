@@ -42,6 +42,9 @@ pub struct Stats {
     /// New pictures of the game that came in the last second, so a game that drops frames has fewer than `content`
     /// says. `None` while the picture stands still, or new ones cannot be told from repeated ones.
     pub game_fps: Option<f32>,
+    /// Hardly anything in the picture changes, and not as often as the game has new pictures, as in a pause where only a
+    /// flame flickers. How fast the game runs then nobody can tell.
+    pub still: bool,
     /// New images per second on the screen.
     pub out_fps: f32,
     /// How many of them were generated.
@@ -135,6 +138,10 @@ pub struct Totals {
     /// Frames by the milliseconds from their arrival until they were checked and came to the pipeline: less than 1, 2, 4
     /// and 8, and more.
     pub checked_ms: [u64; 5],
+    /// Frames that reached the app more than 12 ms later than usual after the time that the card stamped them with: the card
+    /// had them in time, and what comes between it and the app was slow. Such a frame is a hitch whatever the app does. `None`
+    /// means that nobody counted: no frame came yet whose time from the card is known.
+    pub tardy: Option<u64>,
     /// Images by the milliseconds for which the display thread had to wait for a drawable, in the same way.
     pub blocked_ms: [u64; 5],
     /// Images by the milliseconds from when they were drawn and handed over until they were seen, in the same way.
@@ -162,6 +169,73 @@ impl Totals {
     /// Every image is in here at most once, by the refreshes it was late or as one if it never came.
     pub fn missed(&self) -> u64 {
         self.late + self.replaced + self.dropped + self.unready
+    }
+}
+
+/// How much later than usual a frame is tardy, see [`Totals::tardy`].
+const TARDY_US: u32 = 12_000;
+/// What is usual is the middle of so many frames, looked at anew every so many.
+const USUAL_OF: usize = 64;
+const USUAL_EVERY: usize = 16;
+/// So many tardy ones in a row that are all late by about as much are no accident but another signal, or a clock that was
+/// set. After a stall the frames come at once instead, each less late than the one before.
+const USUAL_NOW: usize = 8;
+
+/// Counts the frames that took longer than usual from the card to the app.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Transports {
+    /// The latest ones that were not tardy, in microseconds.
+    latest: [u32; USUAL_OF],
+    seen: usize,
+    usual_us: u32,
+    /// The latest tardy ones, and how many of them came one after the other.
+    late: [u32; USUAL_NOW],
+    in_a_row: usize,
+    pub(crate) tardy: u64,
+}
+
+impl Transports {
+    pub(crate) const fn new() -> Transports {
+        Transports {
+            latest: [0; USUAL_OF],
+            seen: 0,
+            usual_us: 0,
+            late: [0; USUAL_NOW],
+            in_a_row: 0,
+            tardy: 0,
+        }
+    }
+
+    /// Forgets what is usual, but not the count.
+    fn begun_anew(&self) -> Transports {
+        Transports {
+            tardy: self.tardy,
+            ..Transports::new()
+        }
+    }
+
+    pub(crate) fn add(&mut self, transport_ns: u64) {
+        let us = u32::try_from(transport_ns / 1000).unwrap_or(u32::MAX);
+        if self.seen >= USUAL_EVERY && us > self.usual_us.saturating_add(TARDY_US) {
+            self.tardy += 1;
+            self.late.rotate_left(1);
+            self.late[USUAL_NOW - 1] = us;
+            self.in_a_row += 1;
+            if self.in_a_row >= USUAL_NOW && self.late[0].abs_diff(us) < TARDY_US {
+                self.tardy -= USUAL_NOW as u64;
+                *self = self.begun_anew();
+            }
+            return;
+        }
+        self.latest[self.seen % USUAL_OF] = us;
+        self.seen += 1;
+        self.in_a_row = 0;
+        if self.seen.is_multiple_of(USUAL_EVERY) {
+            let mut sorted = self.latest;
+            let sorted = &mut sorted[..self.seen.min(USUAL_OF)];
+            let middle = sorted.len() / 2;
+            self.usual_us = *sorted.select_nth_unstable(middle).1;
+        }
     }
 }
 
@@ -294,6 +368,7 @@ pub(crate) struct Meter {
     last_shown_ns: u64,
     last_new_ns: u64,
     last_arrival_ns: u64,
+    transports: Transports,
     /// Refreshes are counted up to here.
     counted_ns: u64,
     /// Nominal time between images, generated ones included.
@@ -340,6 +415,7 @@ impl Meter {
             last_shown_ns: 0,
             last_new_ns: 0,
             last_arrival_ns: 0,
+            transports: Transports::new(),
             counted_ns: 0,
             interval_ns: 16_666_667,
             paused: true,
@@ -380,6 +456,7 @@ impl Meter {
             undrawn: self.undrawn,
             follower: std::mem::take(&mut self.follower),
             sound: self.sound.clone(),
+            transports: self.transports.begun_anew(),
             #[cfg(feature = "measure")]
             record: std::mem::take(&mut self.record),
             #[cfg(feature = "measure")]
@@ -409,6 +486,14 @@ impl Meter {
         }
         self.elapse(ns);
         self.last_arrival_ns = ns;
+    }
+
+    /// The card stamped the frame that arrived at `arrival_ns` with this time. The two are the same if the time is not known.
+    pub(crate) fn stamped(&mut self, stamp_ns: u64, arrival_ns: u64) {
+        if stamp_ns != arrival_ns {
+            self.transports.add(arrival_ns.saturating_sub(stamp_ns));
+            self.totals.tardy = Some(self.transports.tardy);
+        }
     }
 
     /// The frame that arrived last came to the pipeline so much later.
@@ -772,6 +857,7 @@ impl Meter {
                 (c + r.count, m + r.missed, l + r.lost)
             });
         let images = shown.clone().count() as f32 + lost as f32;
+        let (game_fps, still) = self.pictures.per_second(self.content, now_ns);
         Snapshot {
             delays: shown.filter_map(|s| s.delay_ns).collect(),
             ways: self.ways.values.clone(),
@@ -779,7 +865,8 @@ impl Meter {
             stats: Stats {
                 in_fps: rate(self.arrivals.newest_first(), now_ns),
                 content: self.content,
-                game_fps: self.pictures.per_second(now_ns),
+                game_fps,
+                still,
                 out_fps: rate(self.shown.newest_first().map(|s| s.at_ns), now_ns),
                 made_fps: {
                     let made = self.shown.newest_first().filter(|s| s.delay_ns.is_none());
@@ -812,6 +899,11 @@ const NEW_PICTURE: f64 = 1.5;
 const REPEATED: f32 = 0.005;
 /// With fewer in a second the picture stands still.
 const MOVING: usize = 5;
+/// It does as well while a smaller part of it changes than this, unless there are nearly as many new pictures as the game makes:
+/// also of one in which only a few leaves move there are 30 or 60 in a second. In two minutes of recordings with 30
+/// there never were fewer than 26, however little moved.
+const STILL: f32 = 0.03;
+const STEADY: f32 = 0.8;
 
 /// Counts the new pictures of the game. The cadence is sure of them only while they come at a steady distance, and
 /// calls every frame new otherwise, so that none is hidden. But it is when a game drops frames that there is no such
@@ -822,6 +914,8 @@ struct Pictures {
     noise: Option<f64>,
     /// Since when all of them can be told apart.
     since_ns: Option<u64>,
+    /// When more than a small part of the picture changed for the last time.
+    moved_ns: Option<u64>,
 }
 
 impl Pictures {
@@ -831,11 +925,15 @@ impl Pictures {
             new: Ring::new(256),
             noise: None,
             since_ns: None,
+            moved_ns: None,
         }
     }
 
     /// Returns whether it counts as a new picture.
     fn judged(&mut self, ns: u64, change: Change, reading: Reading) -> bool {
+        if self.moved_ns.is_none() || change.changed.is_none_or(|part| part >= STILL) {
+            self.moved_ns = Some(ns);
+        }
         if !reading.is_new {
             // It fades, so that one strange duplicate does not count for long.
             let faded = self.noise.unwrap_or_default() * 0.8;
@@ -861,13 +959,25 @@ impl Pictures {
         new
     }
 
-    fn per_second(&self, now_ns: u64) -> Option<f32> {
-        let long_enough = now_ns.saturating_sub(self.since_ns?) >= RATE_NS;
+    /// How many there were in the last second, as far as that says how fast a game of this rate runs, and whether the picture
+    /// stands still.
+    fn per_second(&self, rate: ContentRate, now_ns: u64) -> (Option<f32>, bool) {
+        let long_enough =
+            |since: Option<u64>| since.is_some_and(|since| now_ns.saturating_sub(since) >= RATE_NS);
         let new = self.new.newest_first();
         let count = new
             .take_while(|ns| now_ns.saturating_sub(*ns) < RATE_NS)
             .count();
-        (long_enough && count >= MOVING).then_some(count as f32)
+        let usual = match rate {
+            ContentRate::Unknown => f32::INFINITY,
+            ContentRate::F30 => 30.0,
+            ContentRate::F40 => 40.0,
+            ContentRate::F60 => 60.0,
+            ContentRate::F120 => 120.0,
+        };
+        let still = long_enough(self.moved_ns) && (count as f32) < STEADY * usual;
+        let counts = long_enough(self.since_ns) && count >= MOVING && !still;
+        (counts.then_some(count as f32), still)
     }
 }
 
@@ -1008,6 +1118,105 @@ mod tests {
             let got: Vec<i32> = ring.newest_first().collect();
             let want: Vec<i32> = (1..=i).rev().take(3).collect();
             assert_eq!(got, want);
+        }
+    }
+
+    #[test]
+    fn frames_that_take_longer_than_usual_from_the_card_are_counted() {
+        let mut meter = Meter::new();
+        // As in the recordings at 2K60 MJPEG: 26 ms, a little more or less, and two of 18 took 44.
+        let mut frame = 0;
+        let mut come = |meter: &mut Meter, transport_us: u64| {
+            frame += 1;
+            let stamp = START + frame * 1000 * MS / 60;
+            meter.stamped(stamp, stamp + transport_us * 1000);
+        };
+        for i in 0..600 {
+            come(
+                &mut meter,
+                if i % 100 == 99 {
+                    44_100
+                } else {
+                    26_000 + i % 7 * 100
+                },
+            );
+        }
+        assert_eq!(meter.totals.tardy, Some(6));
+        // Not yet 12 ms more, and one whose time is not known.
+        come(&mut meter, 38_000);
+        meter.stamped(START, START);
+        assert_eq!(meter.totals.tardy, Some(6));
+        // Another signal of the same size takes longer. The first ones are not hitches, but one after that is.
+        for _ in 0..100 {
+            come(&mut meter, 45_000);
+        }
+        assert_eq!(meter.totals.tardy, Some(6));
+        come(&mut meter, 62_000);
+        assert_eq!(meter.totals.tardy, Some(7));
+        // The card is opened again in a mode of another size.
+        meter.reset();
+        for _ in 0..100 {
+            come(&mut meter, 62_000);
+        }
+        assert_eq!(meter.totals.tardy, Some(7));
+    }
+
+    #[test]
+    fn frames_without_a_time_from_the_card_are_not_said_to_be_in_time() {
+        let mut meter = Meter::new();
+        assert_eq!(meter.totals.tardy, None);
+        meter.stamped(START, START);
+        assert_eq!(meter.totals.tardy, None);
+        meter.stamped(START, START + 26 * MS);
+        assert_eq!(meter.totals.tardy, Some(0));
+    }
+
+    /// How many frames over 12 ms late there were, and how many of them were counted, when the frames of `stalls` stalls of
+    /// this length come all at once at its end.
+    fn stalls(hz: u64, stalls: u64, length_us: u64) -> (u64, u64) {
+        let mut transports = Transports::new();
+        let mut late = 0;
+        for i in 0..600 * (stalls + 1) {
+            let stamp_us = i * 1_000_000 / hz;
+            let began_us = (i / 600 * 600 * 1_000_000).div_ceil(hz);
+            let held_us = (began_us + length_us).saturating_sub(stamp_us);
+            let held_us = if i < 600 { 0 } else { held_us };
+            late += u64::from(held_us > 12_000);
+            transports.add((26_000 + i % 7 * 100).max(26_000 + held_us) * 1000);
+        }
+        (late, transports.tardy)
+    }
+
+    #[test]
+    fn the_frames_of_a_long_stall_are_counted() {
+        for hz in [60, 120] {
+            for length_ms in [50, 100, 134, 150, 200, 400, 1000, 3000] {
+                let (late, counted) = stalls(hz, 5, length_ms * 1000);
+                assert!(late >= 5 * length_ms * hz / 1000 - 10, "{late}");
+                assert!(
+                    counted.abs_diff(late) <= 5,
+                    "{hz} Hz, {length_ms} ms: {counted} of {late}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn another_signal_is_no_stall_although_it_is_uneven() {
+        for more_us in [13_000, 20_000, 60_000] {
+            let mut transports = Transports::new();
+            let mut tardy_early = 0;
+            for i in 0..2000_u64 {
+                let uneven = i * 7919 % 13 * 500;
+                let level = if i < 1000 { 26_000 } else { 26_000 + more_us };
+                transports.add((level + uneven) * 1000);
+                if i == 1200 {
+                    tardy_early = transports.tardy;
+                }
+            }
+            // One that is only just late enough is learned within three seconds instead of at once.
+            assert_eq!(transports.tardy, tardy_early, "{more_us}");
+            assert!(more_us == 13_000 || tardy_early == 0, "{more_us}");
         }
     }
 
@@ -1164,6 +1373,42 @@ mod tests {
         // Another signal starts anew.
         meter.reset();
         assert_eq!(meter.snapshot(START + 25_001 * MS).stats().game_fps, None);
+    }
+
+    #[test]
+    fn a_pause_in_which_only_a_flame_flickers_has_no_rate() {
+        let (mut cadence, mut meter) = (Cadence::new(60, GRID), Meter::new());
+        let mut frames = 0;
+        // In one of so many frames a part of the picture changes. What is told at the end of these seconds?
+        let mut run = |seconds: u64, part: f32, every: u64| {
+            let mut told = (None, false);
+            for _ in 0..60 * seconds {
+                let part = if frames % every == 0 { part } else { 0.0 };
+                let change = Change {
+                    strength: 100.0 + 1e6 * f64::from(part),
+                    changed: Some(part),
+                };
+                let ns = START + frames * 1_000 * MS / 60;
+                meter.arrived(ns);
+                meter.judged(ns, change, cadence.read(change));
+                let stats = meter.snapshot(ns + MS).stats();
+                told = (stats.game_fps, stats.still);
+                frames += 1;
+            }
+            told
+        };
+        let is = |(count, still): (Option<f32>, bool), want| near(count, want) && !still;
+        assert!(is(run(5, 0.2, 2), 30.0));
+        // The game goes on, and all that moves are a few leaves.
+        assert!(is(run(5, 0.01, 2), 30.0));
+        assert_eq!(run(3, 0.01, 4), (None, true));
+        assert!(is(run(5, 0.2, 2), 30.0));
+        // It has trouble: then much more of the picture changes.
+        assert!(is(run(3, 0.2, 4), 15.0));
+        // A menu without any motion, of which nothing is known at first.
+        assert_eq!(run(3, 0.0, 60), (None, true));
+        meter.reset();
+        assert!(!meter.snapshot(START).stats().still);
     }
 
     const P: u64 = 8 * MS;

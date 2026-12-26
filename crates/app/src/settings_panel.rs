@@ -1,30 +1,36 @@
-//! The window with all settings, beside the video. It draws the list in rows.rs.
+//! The window with all settings, beside the video: presets, the few that most people want, and all others once they are
+//! unfolded. It draws the list in rows.rs.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use b30_core::settings::{Preset, Section, Settings};
 use objc2::rc::{Allocated, Retained};
-use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2::{MainThreadMarker, MainThreadOnly, Message, define_class, msg_send};
 use objc2_app_kit::*;
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
 use crate::controls::{
-    COLUMN, Maker, ROW, Text, activate, label, pad, select, set_enabled, set_hidden, set_text,
-    set_value, size, stack,
+    COLUMN, Choice, Maker, ROW, Text, activate, fill, label, pad, set_enabled, set_hidden,
+    set_text, set_tip, set_value, size, stack,
 };
-use crate::rows::{self, Command, Kind, PRESETS, ROWS, Row, preset_text, section_title};
+use crate::look::{self, Chip, colour, plate};
+use crate::rows::{self, Command, Kind, ROWS, Row, preset_text, section_title};
 use crate::store::Model;
-use crate::text::Facts;
+use crate::text::{self, Facts};
 
 const WIDTH: f64 = 560.0;
-const HEIGHT: f64 = 720.0;
-/// Around the groups, and inside them.
-const MARGIN: f64 = 20.0;
-const PADDING: f64 = 14.0;
+/// The simple view fits into this.
+const HEIGHT: f64 = 600.0;
+/// Around everything.
+const MARGIN: f64 = 24.0;
+/// Below the buttons of the window.
+const TOP: f64 = 36.0;
 /// Between a label and its control.
 const GAP: f64 = 16.0;
-const LIST: f64 = 240.0;
+const LIST: f64 = 232.0;
+/// Presets beside each other: the upper row is for games with 30 frames per second, the lower one for those with more.
+const ACROSS: usize = 3;
 const SLIDER: f64 = 180.0;
 /// Room for "+150 ms".
 const VALUE: f64 = 52.0;
@@ -59,12 +65,12 @@ impl Page {
 pub type Shared = Rc<RefCell<Facts>>;
 
 enum Control {
-    Choice(Retained<NSSegmentedControl>),
+    Choice(Choice),
     Slider(Retained<NSSlider>, Retained<NSTextField>),
-    Switch(Retained<NSSwitch>),
+    Switch(Retained<Chip>),
     /// With the values behind the titles.
     List(Retained<NSPopUpButton>, Rc<RefCell<Vec<(String, String)>>>),
-    Button(Retained<NSButton>),
+    Button(Retained<Chip>),
 }
 
 struct RowView {
@@ -74,14 +80,46 @@ struct RowView {
     control: Control,
 }
 
+/// What is folded away until it is wanted.
+struct Fold {
+    view: Retained<NSView>,
+    button: Retained<Chip>,
+    open: Cell<bool>,
+}
+
+impl Fold {
+    fn turn(&self, open: bool) {
+        self.open.set(open);
+        set_hidden(&self.view, !open);
+        self.button.set_title(if open { LESS } else { MORE });
+        // Most of it is below the edge of the window, and nothing would seem to happen.
+        // SAFETY: a view above another one is one that is held by it.
+        let above = unsafe { self.button.superview() };
+        let page = above
+            .as_ref()
+            .and_then(|column| unsafe { column.superview() });
+        if let (true, Some(column), Some(page)) = (open, above, page) {
+            page.layoutSubtreeIfNeeded();
+            let button = column.convertRect_toView(self.button.frame(), Some(&page));
+            page.scrollPoint(NSPoint::new(0.0, button.origin.y - TOP));
+        }
+    }
+}
+
+const MORE: &str = "Lanjutan";
+const LESS: &str = "Tutup lanjutan";
+
 pub struct SettingsPanel {
     pub window: Retained<NSWindow>,
     _maker: Maker,
     rows: Vec<RowView>,
-    resets: Vec<(Section, Retained<NSButton>)>,
-    /// Three at a time, and one of all is selected.
-    presets: Vec<([Preset; 3], Retained<NSSegmentedControl>)>,
+    /// The groups of those that are folded away, each with its button.
+    groups: Vec<(Section, Retained<Chip>)>,
+    #[cfg(feature = "measure")]
+    fold: Rc<Fold>,
+    presets: Choice,
     preset_hint: Retained<NSTextField>,
+    now: Retained<NSTextField>,
 }
 
 impl SettingsPanel {
@@ -93,207 +131,238 @@ impl SettingsPanel {
     ) -> SettingsPanel {
         let maker = Maker::new(mtm);
         let command: Rc<dyn Fn(Command)> = Rc::new(command);
-        let style = NSWindowStyleMask::Titled
-            | NSWindowStyleMask::Closable
-            | NSWindowStyleMask::Miniaturizable
-            | NSWindowStyleMask::Resizable;
-        // SAFETY: a plain window; it is not released on closing, because we hold it.
-        let window = unsafe {
-            let window = NSWindow::initWithContentRect_styleMask_backing_defer(
-                NSWindow::alloc(mtm),
-                NSRect::new(NSPoint::ZERO, NSSize::new(WIDTH, HEIGHT)),
-                style,
-                NSBackingStoreType::Buffered,
-                false,
-            );
-            window.setReleasedWhenClosed(false);
-            window
-        };
-        window.setTitle(&NSString::from_str("Setelan"));
-        window.setContentMinSize(NSSize::new(WIDTH, 320.0));
-        window.setContentMaxSize(NSSize::new(WIDTH, 2000.0));
-        // Over a game in fullscreen too, instead of leaving it.
-        window.setCollectionBehavior(
-            NSWindowCollectionBehavior::FullScreenAuxiliary
-                | NSWindowCollectionBehavior::MoveToActiveSpace,
-        );
+        let window = window(mtm);
+        let inner = WIDTH - 2.0 * MARGIN;
 
-        // Presets stay in sight.
-        let (mut presets, mut lines) = (Vec::new(), Vec::<Retained<NSView>>::new());
-        for (group, choices) in PRESETS {
-            let name = format!("Preset {}", group.to_lowercase());
-            let title = label(mtm, &name, Text::Title);
-            lines.push(Retained::into_super(Retained::into_super(title)));
-            for &choices in choices {
-                let titles = choices.map(|preset| preset_text(preset).title);
-                let changes = model.clone();
-                let line = maker.segments(&titles, &name, NSControlSize::Large, move |i| {
-                    changes.change(|s| s.apply_preset(choices[i]));
-                });
-                line.setSegmentDistribution(NSSegmentDistribution::FillEqually);
-                size(&line, Some(WIDTH - 2.0 * MARGIN), None);
-                lines.push(Retained::into_super(Retained::into_super(line.clone())));
-                presets.push((choices, line));
-            }
-        }
+        let now = label(mtm, "", Text::Numbers);
+        now.setTextColor(Some(&colour::grey()));
+        let head = ends(mtm, &wordmark(mtm), &now, inner);
+
+        let titles = Preset::ALL.iter().map(|p| preset_text(*p).title);
+        let titles: Vec<_> = titles.collect();
+        let changes = model.clone();
+        let presets = maker.cards(&titles, "Preset", (ACROSS, inner), move |i| {
+            changes.change(|s| s.apply_preset(Preset::ALL[i]));
+        });
         let preset_hint = label(mtm, "", Text::Hint);
-        preset_hint.setPreferredMaxLayoutWidth(WIDTH - 2.0 * MARGIN);
-        let mut views: Vec<&NSView> = lines.iter().map(|line| &**line).collect();
-        views.push(&preset_hint);
-        let top = stack(mtm, COLUMN, 8.0, &views);
-        let top = pad(mtm, &top, MARGIN, 14.0);
+        preset_hint.setPreferredMaxLayoutWidth(inner);
+        size(&preset_hint, Some(inner), None);
 
-        let (mut rows, mut resets, mut groups) = (Vec::new(), Vec::new(), Vec::new());
+        let rows: Vec<RowView> = ROWS
+            .iter()
+            .map(|row| RowView::new(row, &maker, model, facts, &command))
+            .collect();
+        let of = |wanted: &dyn Fn(&Row) -> bool| {
+            let rows = rows.iter().filter(|view| wanted(view.row));
+            let views: Vec<&NSView> = rows.map(|row| &*row.view).collect();
+            stack(mtm, COLUMN, 0.0, &views)
+        };
+        let mut main: Vec<&RowView> = rows.iter().filter(|view| view.row.main.is_some()).collect();
+        main.sort_by_key(|view| view.row.main);
+        let main: Vec<&NSView> = main.into_iter().map(|row| &*row.view).collect();
+        let main = stack(mtm, COLUMN, 0.0, &main);
+
+        let mut groups = Vec::new();
+        let sections = stack(mtm, COLUMN, 24.0, &[]);
         for section in Section::ALL {
-            let mine: Vec<RowView> = ROWS
-                .iter()
-                .filter(|row| row.section == section)
-                .map(|row| RowView::new(row, &maker, model, facts, &command))
-                .collect();
-            let (group, reset) = group(&maker, section, &mine, model);
-            groups.push(group);
-            resets.push((section, reset));
-            rows.extend(mine);
+            let mine = of(&|row| row.main.is_none() && row.section == section);
+            if mine.arrangedSubviews().is_empty() {
+                continue;
+            }
+            let title = section_title(section);
+            let changes = model.clone();
+            let reset = maker.button("Reset", &format!("Reset {title}"), move || {
+                changes.change(|s| s.reset(section));
+            });
+            let head = ends(mtm, &label(mtm, title, Text::Title), &reset, inner);
+            let group = stack(mtm, COLUMN, 4.0, &[&head, &mine]);
+            sections.addArrangedSubview(&group);
+            groups.push((section, reset));
         }
-        let views: Vec<&NSView> = groups.iter().map(|g| &**g).collect();
-        let column = pad(mtm, &stack(mtm, COLUMN, 20.0, &views), MARGIN, 8.0);
+        let fold = Rc::<RefCell<Option<Rc<Fold>>>>::default();
+        let turned = fold.clone();
+        let button = maker.button(MORE, MORE, move || {
+            if let Some(fold) = &*turned.borrow() {
+                fold.turn(!fold.open.get());
+            }
+        });
+        let known = Rc::new(Fold {
+            view: Retained::into_super(sections),
+            button,
+            open: Cell::default(),
+        });
+        known.turn(false);
+        fold.replace(Some(known.clone()));
+
+        let column = stack(
+            mtm,
+            COLUMN,
+            12.0,
+            &[
+                &head,
+                &presets.view,
+                &preset_hint,
+                &main,
+                &known.button,
+                &known.view,
+            ],
+        );
+        column.setCustomSpacing_afterView(20.0, &head);
+        column.setCustomSpacing_afterView(18.0, &preset_hint);
+        column.setCustomSpacing_afterView(18.0, &main);
+        column.setCustomSpacing_afterView(24.0, &known.button);
         let page = Page::new(mtm);
         page.setTranslatesAutoresizingMaskIntoConstraints(false);
         page.addSubview(&column);
-        fill(&column, &page);
+        activate(&[
+            column
+                .topAnchor()
+                .constraintEqualToAnchor_constant(&page.topAnchor(), TOP),
+            column
+                .leadingAnchor()
+                .constraintEqualToAnchor_constant(&page.leadingAnchor(), MARGIN),
+            column
+                .bottomAnchor()
+                .constraintEqualToAnchor_constant(&page.bottomAnchor(), -MARGIN),
+        ]);
         size(&page, Some(WIDTH), None);
 
         let scroll = NSScrollView::new(mtm);
         scroll.setTranslatesAutoresizingMaskIntoConstraints(false);
         scroll.setHasVerticalScroller(true);
         scroll.setDrawsBackground(false);
+        scroll.setAutomaticallyAdjustsContentInsets(false);
         scroll.setDocumentView(Some(&page));
         let content = NSView::new(mtm);
-        content.addSubview(&top);
         content.addSubview(&scroll);
-        activate(&[
-            top.topAnchor()
-                .constraintEqualToAnchor(&content.topAnchor()),
-            top.leadingAnchor()
-                .constraintEqualToAnchor(&content.leadingAnchor()),
-            top.trailingAnchor()
-                .constraintEqualToAnchor(&content.trailingAnchor()),
-            scroll
-                .topAnchor()
-                .constraintEqualToAnchor(&top.bottomAnchor()),
-            scroll
-                .leadingAnchor()
-                .constraintEqualToAnchor(&content.leadingAnchor()),
-            scroll
-                .trailingAnchor()
-                .constraintEqualToAnchor(&content.trailingAnchor()),
-            scroll
-                .bottomAnchor()
-                .constraintEqualToAnchor(&content.bottomAnchor()),
-        ]);
+        fill(&scroll, &content);
         window.setContentView(Some(&content));
         window.recalculateKeyViewLoop();
         SettingsPanel {
             window,
             _maker: maker,
             rows,
-            resets,
+            groups,
+            #[cfg(feature = "measure")]
+            fold: known,
             presets,
             preset_hint,
+            now,
         }
+    }
+
+    /// Shows what is folded away, or folds it away again.
+    #[cfg(feature = "measure")]
+    pub fn unfold(&self, open: bool) {
+        self.fold.turn(open);
+    }
+
+    /// All that can be scrolled to.
+    #[cfg(feature = "measure")]
+    pub fn page(&self) -> Option<Retained<NSView>> {
+        let scroll = self.window.contentView()?.subviews().firstObject()?;
+        scroll.downcast_ref::<NSScrollView>()?.documentView()
     }
 
     /// Shows these values. What is as it was is left alone.
     pub fn refresh(&self, settings: &Settings, facts: &Facts) {
-        for (choices, line) in &self.presets {
-            let at = choices.iter().position(|p| settings.preset() == Some(*p));
-            select(line, at);
-            for (preset, i) in choices.iter().zip(0..) {
-                let delay = rows::preset_delay(*preset, settings, facts);
-                let tip = NSString::from_str(&format!("Tambahan delay {delay}"));
-                if line.toolTipForSegment(i).as_deref() != Some(&*tip) {
-                    line.setToolTip_forSegment(Some(&tip), i);
-                }
-            }
+        let [input, rate, delay] = text::status_line(facts);
+        let now = [input, rate, delay].into_iter().filter(|t| !t.is_empty());
+        set_text(&self.now, &now.collect::<Vec<_>>().join("   "));
+        let chosen = settings.chosen_preset();
+        let pure = settings.preset().is_some();
+        for (chip, &preset) in self.presets.chips.iter().zip(Preset::ALL) {
+            chip.set_on(pure && preset == chosen);
+            chip.set_marked(!pure && preset == chosen);
+            chip.set_detail(&rows::preset_promise(preset, settings, facts));
+            let delay = rows::preset_delay(preset, settings, facts);
+            set_tip(chip, &format!("Tambahan delay {delay}"));
         }
         set_text(&self.preset_hint, &rows::preset_hint(settings, facts));
-        for (section, button) in &self.resets {
+        for (section, button) in &self.groups {
             let mut base = settings.clone();
             base.reset(*section);
-            set_enabled(button, base != *settings);
+            // It is only there when it does something.
+            set_hidden(button, base == *settings);
         }
+        // Those that are folded away too, so that they are right as soon as they are seen.
         for row in &self.rows {
             row.refresh(settings, facts);
         }
     }
 }
 
-/// `inner` fills `outer`.
-fn fill(inner: &NSView, outer: &NSView) {
-    activate(&[
-        inner
-            .leadingAnchor()
-            .constraintEqualToAnchor(&outer.leadingAnchor()),
-        inner
-            .trailingAnchor()
-            .constraintEqualToAnchor(&outer.trailingAnchor()),
-        inner
-            .topAnchor()
-            .constraintEqualToAnchor(&outer.topAnchor()),
-        inner
-            .bottomAnchor()
-            .constraintEqualToAnchor(&outer.bottomAnchor()),
-    ]);
+fn window(mtm: MainThreadMarker) -> Retained<NSWindow> {
+    let style = NSWindowStyleMask::Titled
+        | NSWindowStyleMask::Closable
+        | NSWindowStyleMask::Miniaturizable
+        | NSWindowStyleMask::Resizable
+        | NSWindowStyleMask::FullSizeContentView;
+    // SAFETY: a plain window; it is not released on closing, because we hold it.
+    let window = unsafe {
+        let window = NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            NSRect::new(NSPoint::ZERO, NSSize::new(WIDTH, HEIGHT)),
+            style,
+            NSBackingStoreType::Buffered,
+            false,
+        );
+        window.setReleasedWhenClosed(false);
+        window
+    };
+    window.setTitle(&NSString::from_str("Setelan"));
+    window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+    window.setTitlebarAppearsTransparent(true);
+    window.setBackgroundColor(Some(&colour::ink()));
+    // SAFETY: a constant that AppKit defines.
+    let dark = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua });
+    window.setAppearance(dark.as_deref());
+    window.setContentMinSize(NSSize::new(WIDTH, 320.0));
+    window.setContentMaxSize(NSSize::new(WIDTH, 2000.0));
+    // Over a game in fullscreen too, instead of leaving it.
+    window.setCollectionBehavior(
+        NSWindowCollectionBehavior::FullScreenAuxiliary
+            | NSWindowCollectionBehavior::MoveToActiveSpace,
+    );
+    window
 }
 
-/// The rows of a section on a plain ground, with its name and a reset above.
-fn group(
-    maker: &Maker,
-    section: Section,
-    rows: &[RowView],
-    model: &Rc<Model>,
-) -> (Retained<NSView>, Retained<NSButton>) {
-    let mtm = maker.mtm;
-    let title = section_title(section);
-    let changes = model.clone();
-    let reset = maker.button("Reset", &format!("Reset {title}"), move || {
-        changes.change(|s| s.reset(section));
-    });
-    reset.setControlSize(NSControlSize::Small);
-    let name = label(mtm, title, Text::Title);
-    let head = NSView::new(mtm);
-    head.setTranslatesAutoresizingMaskIntoConstraints(false);
-    head.addSubview(&name);
-    head.addSubview(&reset);
-    let width = WIDTH - 2.0 * MARGIN;
-    size(&head, Some(width), Some(24.0));
-    activate(&[
-        name.leadingAnchor()
-            .constraintEqualToAnchor(&head.leadingAnchor()),
-        name.centerYAnchor()
-            .constraintEqualToAnchor(&head.centerYAnchor()),
-        reset
-            .trailingAnchor()
-            .constraintEqualToAnchor(&head.trailingAnchor()),
-        reset
-            .centerYAnchor()
-            .constraintEqualToAnchor(&head.centerYAnchor()),
-    ]);
+/// The name of the app, with what it is about in the loud colour.
+fn wordmark(mtm: MainThreadMarker) -> Retained<NSView> {
+    // SAFETY: a constant that AppKit defines.
+    let font = NSFont::systemFontOfSize_weight(19.0, unsafe { NSFontWeightSemibold });
+    let word = |text: &str, colour: &NSColor| {
+        let word = label(mtm, text, Text::Body);
+        word.setFont(Some(&font));
+        word.setTextColor(Some(colour));
+        word
+    };
+    let fps = word("FPS", &colour::ink());
+    let fps = plate(mtm, &fps, (6.0, 1.0), Some(colour::lime()), None);
+    let mark = stack(mtm, ROW, 4.0, &[&word("Bye30", &colour::paper()), &fps]);
+    Retained::into_super(mark)
+}
 
-    let views: Vec<&NSView> = rows.iter().map(|row| &*row.view).collect();
-    let column = pad(mtm, &stack(mtm, COLUMN, 0.0, &views), PADDING, 6.0);
-    let ground = NSBox::new(mtm);
-    ground.setBoxType(NSBoxType::Custom);
-    ground.setTitlePosition(NSTitlePosition::NoTitle);
-    ground.setBorderWidth(0.0);
-    ground.setCornerRadius(10.0);
-    ground.setFillColor(&NSColor::quaternarySystemFillColor());
-    ground.setTranslatesAutoresizingMaskIntoConstraints(false);
-    ground.addSubview(&column);
-    fill(&column, &ground);
-    size(&ground, Some(width), None);
-    let group = stack(mtm, COLUMN, 6.0, &[&head, &ground]);
-    (Retained::into_super(group), reset)
+/// Two things at the ends of a line.
+fn ends(mtm: MainThreadMarker, left: &NSView, right: &NSView, width: f64) -> Retained<NSView> {
+    let line = NSView::new(mtm);
+    line.setTranslatesAutoresizingMaskIntoConstraints(false);
+    line.addSubview(left);
+    line.addSubview(right);
+    size(&line, Some(width), Some(28.0));
+    activate(&[
+        left.leadingAnchor()
+            .constraintEqualToAnchor(&line.leadingAnchor()),
+        left.centerYAnchor()
+            .constraintEqualToAnchor(&line.centerYAnchor()),
+        right
+            .trailingAnchor()
+            .constraintEqualToAnchor(&line.trailingAnchor()),
+        right
+            .centerYAnchor()
+            .constraintEqualToAnchor(&line.centerYAnchor()),
+    ]);
+    line
 }
 
 impl RowView {
@@ -308,13 +377,11 @@ impl RowView {
         let model = model.clone();
         let (control, view): (Control, Retained<NSView>) = match &row.kind {
             Kind::Choice { titles, set, .. } => {
-                let c = maker.segments(titles, row.label, NSControlSize::Regular, move |i| {
+                let c = maker.segments(titles, row.label, move |i| {
                     model.change(|s| set(s, i));
                 });
-                (
-                    Control::Choice(c.clone()),
-                    Retained::into_super(Retained::into_super(c)),
-                )
+                let view = c.view.clone();
+                (Control::Choice(c), view)
             }
             Kind::Slider { range, set, .. } => {
                 let slider = maker.slider(*range, row.label, move |value| {
@@ -336,10 +403,7 @@ impl RowView {
                     let now = facts.borrow().clone();
                     model.change(|s| set(s, &now, on));
                 });
-                (
-                    Control::Switch(c.clone()),
-                    Retained::into_super(Retained::into_super(c)),
-                )
+                (Control::Switch(c.clone()), view_of(&c))
             }
             Kind::List { set, .. } => {
                 let values = Rc::<RefCell<Vec<(String, String)>>>::default();
@@ -350,33 +414,36 @@ impl RowView {
                         model.change(|s| set(s, &value));
                     }
                 });
-                size(&c, Some(LIST), None);
-                let view: Retained<NSView> =
-                    Retained::into_super(Retained::into_super(Retained::into_super(c.clone())));
+                c.setBordered(false);
+                size(&c, Some(LIST - 16.0), Some(28.0));
+                let line = Some(colour::line());
+                let view = plate(mtm, &c, (8.0, 0.0), Some(colour::card()), line);
                 (Control::List(c, values), view)
             }
-            Kind::Button(title, what, _) => {
+            Kind::Button { titles, what, .. } => {
                 let command = command.clone();
-                let c = maker.button(title, row.label, move || command(*what));
-                (
-                    Control::Button(c.clone()),
-                    Retained::into_super(Retained::into_super(c)),
-                )
+                let c = maker.button("", row.label, move || command(*what));
+                // As wide as the longest, as the text beside it keeps its width.
+                let widths = titles
+                    .iter()
+                    .map(|title| look::width(title, &look::Kind::Action.font()));
+                size(&c, Some(widths.fold(0.0, f64::max) + 24.0), None);
+                (Control::Button(c.clone()), view_of(&c))
             }
         };
         let hint = label(mtm, "", Text::Hint);
         let name = label(mtm, row.label, Text::Body);
-        let inner = WIDTH - 2.0 * (MARGIN + PADDING);
+        let inner = WIDTH - 2.0 * MARGIN;
         let left = inner - GAP - view.fittingSize().width.ceil();
         for text in [&name, &hint] {
             text.setPreferredMaxLayoutWidth(left);
         }
         let texts = stack(mtm, COLUMN, 2.0, &[&name, &hint]);
         size(&texts, Some(left), None);
-        let line = pad(mtm, &stack(mtm, ROW, GAP, &[&texts, &view]), 0.0, 7.0);
+        let line = pad(mtm, &stack(mtm, ROW, GAP, &[&texts, &view]), 0.0, 8.0);
         size(&line, Some(inner), None);
         line.heightAnchor()
-            .constraintGreaterThanOrEqualToConstant(36.0)
+            .constraintGreaterThanOrEqualToConstant(44.0)
             .setActive(true);
         RowView {
             row,
@@ -392,14 +459,16 @@ impl RowView {
         if !shown {
             return;
         }
-        let hint = self.row.hint(settings, facts);
+        let hint = self.row.brief(settings, facts);
         set_hidden(&self.hint, hint.is_empty());
+        // The rest of it is there for whoever wants to know.
+        set_tip(&self.view, &self.row.hint(settings, facts));
         let new_hint = set_text(&self.hint, &hint);
         match (&self.control, &self.row.kind) {
             (Control::Choice(c), Kind::Choice { get, .. }) => {
-                select(c, Some(get(settings)));
+                c.select(Some(get(settings)));
                 if new_hint {
-                    c.setAccessibilityHelp(Some(&NSString::from_str(&hint)));
+                    c.set_help(&hint);
                 }
             }
             (
@@ -421,14 +490,7 @@ impl RowView {
                 }
             }
             (Control::Switch(c), Kind::Switch { get, .. }) => {
-                let state = if get(settings, facts) {
-                    NSControlStateValueOn
-                } else {
-                    NSControlStateValueOff
-                };
-                if c.state() != state {
-                    c.setState(state);
-                }
+                c.set_on(get(settings, facts));
             }
             (Control::List(c, values), Kind::List { get, items, .. }) => {
                 let items = items(settings, facts);
@@ -442,10 +504,23 @@ impl RowView {
                     c.selectItemAtIndex(at);
                 }
             }
-            (Control::Button(c), Kind::Button(.., can)) => set_enabled(c, can(facts)),
+            (
+                Control::Button(c),
+                Kind::Button {
+                    titles, now, can, ..
+                },
+            ) => {
+                c.set_title(titles[now(facts).min(titles.len() - 1)]);
+                set_enabled(c, can(facts));
+            }
             _ => {}
         }
     }
+}
+
+fn view_of(chip: &Chip) -> Retained<NSView> {
+    let view: &NSView = chip;
+    view.retain()
 }
 
 /// Directly into the menu: the button itself leaves out what has the same title.

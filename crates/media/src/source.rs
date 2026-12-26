@@ -24,8 +24,8 @@ use crate::capture::{
 };
 use crate::change::FrameSample;
 use crate::modes::{
-    CaptureMode, ProbeMeter, ProbeResult, Wanted, choose_probed, is_steady, probe_candidates,
-    rank_modes,
+    CaptureMode, ProbeMeter, ProbeResult, Wanted, choose_probed, is_steady, keeps_rate,
+    probe_candidates, rank_modes,
 };
 
 const TICK: Duration = Duration::from_millis(250);
@@ -44,6 +44,9 @@ const GIVE_UP_NS: u64 = 3_000_000_000;
 /// How often a remembered mode is opened again without a picture until others get their turn. The console is
 /// probably just off.
 const MAX_PATIENCE: u32 = 3;
+/// The same for a mode that worked before and sends black on time, as a card does while the console is off: for a minute,
+/// then the others get their turn, because a card may have a mode that is only black.
+const MAX_PATIENCE_BLACK: u32 = 5;
 /// How often the other modes are tried again when the last resort stalls. The console may have been off when
 /// they were tried, but each time costs seconds of picture.
 const MAX_SECOND_LOOKS: u32 = 3;
@@ -196,6 +199,25 @@ impl ModeTrial {
     /// Whether the mode kept all it promised.
     fn is_good(&self) -> bool {
         is_steady(&self.result) && self.has_its_size()
+    }
+
+    fn is_wanted(&self, wanted: Wanted) -> bool {
+        let mode = &self.result.mode;
+        wanted == Some((mode.width, mode.height, mode.nominal_fps()))
+    }
+
+    /// Whether it is good, or good enough for who asked for this very size and rate: all frames came whole, only not evenly, as
+    /// large ones do while the Mac is busy. The pacer evens that out, but nobody can give back the size. A flash in a compressed
+    /// picture is the game's; the cards that flicker do so without compression.
+    fn serves(&self, wanted: Wanted) -> bool {
+        let result = &self.result;
+        self.is_good()
+            || self.is_wanted(wanted)
+                && self.picture
+                && self.complete
+                && self.has_its_size()
+                && keeps_rate(result)
+                && (result.flashes == 0 || result.mode.compressed)
     }
 
     /// Whether all that was wrong is when the frames came.
@@ -447,6 +469,8 @@ struct Driver<H: Hardware> {
     second_looks: u32,
     /// There was a picture a moment ago, so a mode without one is to blame itself.
     expect_picture: bool,
+    /// The remembered mode was opened once more, although another one had a picture just before and it had none.
+    doubted: bool,
     /// Take the device at its frames and not at its word: every mode it could use was refused.
     unchecked: bool,
     /// Try the wanted mode although another one is known.
@@ -502,6 +526,7 @@ impl<H: Hardware> Driver<H> {
             in_vain: 0,
             second_looks: 0,
             expect_picture: false,
+            doubted: false,
             unchecked: false,
             look_again: true,
             left_slow: false,
@@ -582,6 +607,7 @@ impl<H: Hardware> Driver<H> {
         self.in_vain = 0;
         self.second_looks = 0;
         self.expect_picture = false;
+        self.doubted = false;
         self.unchecked = false;
         self.left_slow = false;
         self.slow_since_ns = None;
@@ -653,7 +679,7 @@ impl<H: Hardware> Driver<H> {
                 return;
             };
             let trial = trial.outcome(&mode, self.status.mismatch.clone());
-            let good = trial.is_good();
+            let good = trial.serves(self.config.wanted);
             self.trials.retain(|t| !t.result.mode.is_same(&mode));
             self.trials.push(trial);
             self.show_trials();
@@ -670,8 +696,10 @@ impl<H: Hardware> Driver<H> {
     /// Whether the mode sent something when it was tried, but was not good. One that sent nothing may have failed only
     /// because there was no signal.
     fn was_worse(&self, mode: &CaptureMode) -> bool {
+        let wanted = self.config.wanted;
+        let bad = |t: &ModeTrial| t.result.fps > 0.0 && !t.serves(wanted);
         let mut trials = self.trials.iter();
-        trials.any(|t| t.result.mode.is_same(mode) && t.result.fps > 0.0 && !t.is_good())
+        trials.any(|t| t.result.mode.is_same(mode) && bad(t))
     }
 
     /// Opens the device again in the mode that is to be used now. There is a picture, so the next one has to have one.
@@ -970,10 +998,18 @@ impl<H: Hardware> Driver<H> {
             let at = watch.last_ns.load(Relaxed);
             self.history.stalled(&mode, at, lasted);
             self.in_vain = 0;
+            self.doubted = false;
         } else {
             self.history.no_picture();
             self.in_vain += 1;
         }
+        let only_black = lasted.is_none() && watch.last_ns.load(Relaxed) != 0;
+        let trusts_black = only_black && self.is_trusted(&mode);
+        let patience = if trusts_black {
+            MAX_PATIENCE_BLACK
+        } else {
+            MAX_PATIENCE
+        };
         // There is no picture to interrupt now, so this is the time to go back to a mode that failed long ago.
         if self.origin != Origin::Chosen
             && let Some(saved) = self.saved(device)
@@ -989,7 +1025,13 @@ impl<H: Hardware> Driver<H> {
                 return None;
             }
             Origin::Chosen | Origin::LastResort => return Some(mode),
-            Origin::Tested if lasted.is_none() && !expected && self.in_vain <= MAX_PATIENCE => {
+            Origin::Tested if lasted.is_none() && !expected && self.in_vain <= patience => {
+                return Some(mode);
+            }
+            // The console may be black for some seconds just now, as between its logo and its menu.
+            Origin::Tested if expected && trusts_black && !self.doubted => {
+                self.doubted = true;
+                self.expect_picture = true;
                 return Some(mode);
             }
             Origin::Tested if lasted.is_none() && expected => {
@@ -1096,7 +1138,8 @@ impl<H: Hardware> Driver<H> {
         modes.retain(is_wanted);
         self.trials.clear();
         self.try_modes(device, &modes, 0)?;
-        let mut good = self.trials.iter().filter(|t| t.picture && t.is_good());
+        let serves = |t: &&ModeTrial| t.picture && t.serves(wanted);
+        let mut good = self.trials.iter().filter(serves);
         let mode = good.next().map(|t| t.result.mode);
         if let Some(mode) = mode {
             self.status.tested.retain(|(m, _)| *m != device.model);
@@ -1114,7 +1157,7 @@ impl<H: Hardware> Driver<H> {
         let trial = |mode: &CaptureMode| self.trials.iter().find(|t| t.result.mode.is_same(mode));
         let usable = self.usable(device).into_iter();
         let silent: Vec<CaptureMode> = usable
-            .take_while(|m| !trial(m).is_some_and(|t| t.picture && t.is_good()))
+            .take_while(|m| !trial(m).is_some_and(|t| t.picture && t.serves(self.config.wanted)))
             .filter(|m| trial(m).is_some_and(|t| !t.picture || !t.complete))
             .collect();
         self.try_modes(device, &silent, BLACK_START_NS)
@@ -1136,7 +1179,7 @@ impl<H: Hardware> Driver<H> {
             let stop = move || waiting.load(Relaxed) > 0;
             match self.try_mode(device, mode, black_ns, &stop) {
                 Ok(trial) => {
-                    let good = trial.is_good();
+                    let good = trial.serves(self.config.wanted);
                     self.trials.retain(|t| !t.result.mode.is_same(mode));
                     self.trials.push(trial);
                     // Black is good enough only as long as nothing shows that the console is on.
@@ -1175,7 +1218,7 @@ impl<H: Hardware> Driver<H> {
         let check = !self.unchecked;
         let probe = || probe(&self.hardware, &device.id, mode, check, black_ns, stop);
         let first = probe()?;
-        if !first.is_uneven() || stop() {
+        if !first.is_uneven() || first.serves(self.config.wanted) || stop() {
             return Ok(first);
         }
         let second = probe().ok().filter(|t| t.is_better_than(&first));
@@ -1239,10 +1282,14 @@ fn offered(device: &DeviceInfo, mode: &CaptureMode) -> Option<CaptureMode> {
     find(mode).or_else(|| find(&otherwise))
 }
 
-/// The best mode among those that sent anything: with a picture before without, then steady, then in the size
-/// it promised. A steady picture in another size is of more use than an uneven one in the right size.
+/// The best mode among those that sent anything: with a picture before without, then the wanted one if it will do, then steady,
+/// then in the size it promised. Where nothing is wanted, a steady picture in another size is of more use than an uneven one in
+/// the right size.
 fn choose_trial(trials: &[ModeTrial], wanted: Wanted) -> Option<&ModeTrial> {
-    let worth = |t: &ModeTrial| (t.picture, is_steady(&t.result), t.has_its_size());
+    let worth = |t: &ModeTrial| {
+        let asked_for = t.is_wanted(wanted) && t.serves(wanted);
+        (t.picture, asked_for, is_steady(&t.result), t.has_its_size())
+    };
     let sent = || trials.iter().filter(|t| t.result.fps > 0.0);
     let best = sent().map(worth).max()?;
     let results: Vec<ProbeResult> = sent()

@@ -176,9 +176,14 @@ pub struct ProbeResult {
     pub transport_ms: f64,
 }
 
+/// Whether as many frames came as the mode promised.
+pub fn keeps_rate(result: &ProbeResult) -> bool {
+    result.fps >= result.mode.fps * MIN_RATE
+}
+
 /// Whether the mode kept what it promised.
 pub fn is_steady(result: &ProbeResult) -> bool {
-    result.fps >= result.mode.fps * MIN_RATE
+    keeps_rate(result)
         && result.jitter_ms <= 1000.0 / result.mode.fps * MAX_JITTER
         && result.flashes == 0
 }

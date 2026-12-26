@@ -17,13 +17,16 @@ use crate::appleconvert::{Conversion, ConversionPair};
 use crate::applequick::{Quick, QuickPair};
 use crate::detail::{Between, Detail};
 use crate::framegen::{Encoder, dispatch, encoder, textures, wait};
-use crate::margin::{Inside, Margin};
+use crate::margin::{self, Inside, Margin};
 use crate::processor::Surface;
 use crate::still::{Moved, Still, Unseen};
 use crate::{ComputePipeline, Frame, FramePool, Gpu, MediaError};
 
 /// How far from the middle an image can be and still count as in the middle.
 const MIDDLE: f32 = 0.01;
+/// Frames that came closer than this belong to the same scene, unless it was seen that they do not. The pipeline leaves out pairs
+/// when time is short.
+pub(crate) const NEAR_NS: u64 = 250_000_000;
 
 /// How long the parts of a pair took, as this app sees it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -41,6 +44,8 @@ pub(crate) struct AppleGen {
     gpu: Gpu,
     size: (u32, u32),
     margin: Margin,
+    /// The bars of a film in the latest frame that was looked at.
+    bars: Option<(Frame, u32)>,
     still: Still,
     way: AppleWay,
     engine: Option<Engine>,
@@ -69,7 +74,7 @@ pub(crate) struct ApplePair {
     a: Frame,
     b: Frame,
     inside: Inside,
-    /// None until the motion is known, if the pair does not follow the last one.
+    /// None until the motion is known, if the pair is the first one of a scene.
     copies: Option<Copies>,
 }
 
@@ -77,6 +82,11 @@ impl ApplePair {
     /// The part of the frames that the engine was given. What it makes around that is not theirs.
     pub(crate) fn inside(&self) -> Inside {
         self.inside
+    }
+
+    /// Whether it is the first pair of a scene, or the first after a gap.
+    pub(crate) fn is_first(&self) -> bool {
+        self.copies.is_none()
     }
 }
 
@@ -105,6 +115,7 @@ impl AppleGen {
             gpu: gpu.clone(),
             size,
             margin: Margin::default(),
+            bars: None,
             still: Still::new(gpu, size)?,
             way: AppleWay::default(),
             engine: None,
@@ -134,8 +145,8 @@ impl AppleGen {
     /// Lets the engine begin, so that it works while the rest still looks for motion and cuts. `None` while there is no
     /// engine.
     ///
-    /// What stands still is known from the pair before. A pair that does not follow one waits until [`AppleGen::finish`],
-    /// otherwise its image would show text twice.
+    /// What stands still is known from the pair before, also if frames were left out since then. The first pair of a scene waits
+    /// until [`AppleGen::finish`], otherwise its image would show text twice.
     pub(crate) fn begin(&mut self, a: &Frame, b: &Frame) -> Result<Option<ApplePair>, MediaError> {
         let started = Instant::now();
         self.take_loaded()?;
@@ -144,9 +155,20 @@ impl AppleGen {
         if self.engine.is_none() {
             return Ok(None);
         }
-        let follows = self.last.take().is_some_and(|last| last.is_same(a));
+        // While they slide, the higher ones: what one frame has black, the engine would pull into the picture.
+        let before = self.bars.take().filter(|(frame, _)| frame.is_same(a));
+        let before = before.map_or_else(|| margin::bars(a, inside), |(_, lines)| Ok(lines))?;
+        let lines = margin::bars(b, inside)?;
+        self.bars = Some((b.clone(), lines));
+        let inside = inside.between_bars(lines.max(before));
+
+        let last = self.last.take();
+        let near = |last: &Frame| a.pts_ns().abs_diff(last.pts_ns()) < NEAR_NS;
         self.timings = AppleTimings::default();
-        let copies = if follows {
+        let copies = if last.as_ref().is_some_and(near) {
+            if last.is_some_and(|last| !last.is_same(a)) {
+                self.still.jump();
+            }
             Some(self.start(a, b, inside)?)
         } else {
             self.still.forget();

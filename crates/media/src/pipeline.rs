@@ -19,7 +19,7 @@ use std::time::Duration;
 use b30_core::cadence::{Cadence, Change, ContentRate};
 use b30_core::pacer::{AdaptiveLead, Pacer, Schedule, Slot, Take, VblankClock};
 use b30_core::plan::{Able, GenPlan, PlanInput, PlanSelector, stretched_images};
-use b30_core::settings::{FrameGenMode, OutputFps, Settings};
+use b30_core::settings::{FrameGenMode, OutputFps, ScreenSync, Settings};
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
@@ -34,13 +34,16 @@ use crate::capture::now_ns;
 use crate::display::{self, DisplayLoop, Event, Waker, ns};
 use crate::generator::{self, Generation, Job, Making, Planned, Room, Task, Worker};
 use crate::governor::{self, Backoff, Judgement, Slow};
+use crate::headroom::{self, Headroom};
 use crate::meter::{Due, Meter, New, SETTLE_NS, Stats, Tally, Totals, Trouble};
+use crate::motiontest::{self, Setup, TestPicture};
+use crate::response::{self, Responds, Rhythm};
 use crate::{
-    ChangeMeter, Controls, Frame, FrameGenEngine, FrameSink, Gpu, Look, MediaError, Renderer,
-    UpscaleEngine, guard,
+    ChangeMeter, Controls, Frame, FrameGenEngine, FrameSink, Gpu, Look, MediaError, MotionSpeed,
+    Push, Renderer, Strength, UpscaleEngine, guard,
 };
 
-use enlarge::{Coming, Enlarge};
+use enlarge::{Coming, Enlarge, Large};
 use way::Line;
 
 /// Without a frame for this long the display thread sleeps until the next one.
@@ -63,7 +66,7 @@ const STEADY_NS: u64 = 2_000_000;
 /// Not for more frames in a row than this. If they go on coming just before the refresh, one is left out.
 const MAX_STEADY: u32 = 120;
 /// A frame is expected so much later than an even signal would bring it.
-const JITTER_NS: u64 = 1_000_000;
+pub(crate) const JITTER_NS: u64 = 1_000_000;
 /// An image that is expected to be late by this much is begun all the same: if that is wrong nothing is lost, and leaving
 /// out every second one loses more than one that is late.
 const DOUBT_NS: u64 = 300_000;
@@ -94,6 +97,8 @@ pub struct Condition {
     pub degraded: Option<Slow>,
     /// Whether `degraded` has gone so far that nothing is generated.
     pub paused: bool,
+    /// Whether the card or its cable loses pictures of this signal all the time, see [`Pipeline::lost_by_card_pct`].
+    pub loses: bool,
 }
 
 type Listener = Box<dyn Fn(Condition) + Send + Sync>;
@@ -114,8 +119,6 @@ pub(crate) struct Shared {
     pub(crate) stop: AtomicBool,
     /// The GPU is drawing an image for the generator.
     pub(crate) drawing: AtomicBool,
-    /// See [`Pipeline::compare`].
-    comparing: AtomicBool,
     #[cfg(feature = "measure")]
     pub(crate) keep: crate::measure::Keep,
 }
@@ -132,7 +135,6 @@ impl Shared {
             enlarging: Condvar::new(),
             stop: AtomicBool::new(false),
             drawing: AtomicBool::new(false),
-            comparing: AtomicBool::new(false),
             #[cfg(feature = "measure")]
             keep: crate::measure::Keep::default(),
         }
@@ -163,6 +165,7 @@ impl Shared {
             },
             degraded,
             paused: degraded.is_some() && engine.factor <= 1,
+            loses: engine.wire.loses,
         }
     }
 
@@ -176,6 +179,8 @@ impl Shared {
 /// An image in the pacer.
 struct Queued {
     frame: Frame,
+    /// If it is a real one that is enlarged.
+    large: Option<Large>,
     /// Where it should be shown. The pacer may take it later.
     slot: u64,
     moment: f64,
@@ -228,6 +233,7 @@ impl DisplayRate {
 /// The latest real frame, for images between it and the next.
 struct Real {
     frame: Frame,
+    large: Option<Large>,
     slot: u64,
     moment: f64,
 }
@@ -242,12 +248,30 @@ struct Waiting {
     next_ns: u64,
 }
 
+/// A picture that is drawn a little further than it should be, see response.rs.
+#[derive(Clone, Debug)]
+struct Pushing {
+    /// What the screen shows until then, and this picture.
+    old: Frame,
+    new: Frame,
+    strength: Strength,
+    held_ns: u64,
+}
+
+/// What is on the screen like that, and until when it should be.
+struct Pushed {
+    frame: Frame,
+    until_ns: u64,
+}
+
 /// How to show a frame.
 #[derive(Clone, Copy, Debug)]
 struct Showing {
     plan: GenPlan,
     /// The nominal time since the previous frame.
     interval_ns: u64,
+    /// Until the next one that is not left out, if nothing goes wrong.
+    every_ns: u64,
     /// From one picture of the game to the next, as far as its rate is known.
     game_ns: u64,
     /// How many images there are for it, itself included.
@@ -256,6 +280,8 @@ struct Showing {
     generating: bool,
     /// Whether it only shows the frame before once more.
     same: bool,
+    /// Whether that is known. At first every frame counts as a new one.
+    sure: bool,
 }
 
 /// Frames that are not needed any more. Drop them without holding a lock: that can take a while, and the
@@ -266,7 +292,7 @@ struct Unused {
     _before: Option<Waiting>,
     _shown: Option<Frame>,
     _previous: Option<Real>,
-    _enlarged: [Option<Frame>; 3],
+    _enlarged: enlarge::Stopped,
     _started_over: StartedOver,
 }
 
@@ -275,6 +301,14 @@ type StartedOver = (Pacer<Queued>, VecDeque<Job>);
 
 /// What is not needed any more when a frame came.
 type Arrived = (Option<StartedOver>, Option<Frame>);
+
+/// The frames of a pair at the size of the window.
+pub(crate) enum Both {
+    There([Frame; 2]),
+    /// They still help its images if they come before this.
+    Until(u64),
+    Never,
+}
 
 /// Decides what each refresh shows. Knows neither the screen nor real time, so tests can run it.
 pub(crate) struct Engine {
@@ -290,6 +324,8 @@ pub(crate) struct Engine {
     /// Without waiting for the display: how long before a refresh images are handed over, so that they change between two
     /// of them. 0 to do it as soon as they are drawn.
     hold_ns: u64,
+    /// Whether images wait for the display if the user leaves that to the app.
+    auto: sync::Auto,
     /// How many images may be on their way to the screen, and whether they come at every refresh.
     pace: way::Pace,
     /// Whether that leaves fewer images than the plan has for the chosen output.
@@ -335,7 +371,26 @@ pub(crate) struct Engine {
     settings: Settings,
     /// On the screen now, to draw it again when the window or the settings change.
     shown: Option<Frame>,
+    /// Whether that was generated.
+    shown_generated: bool,
     redraw: bool,
+    /// How long each picture stays before the next one comes, as far as that is known.
+    image_ns: u64,
+    /// The one on the screen, if it is pushed and has to be drawn again without that when no other one comes.
+    pushed: Option<Pushed>,
+    /// Arrival of the last frames that had nothing to do with the one before.
+    cuts: [u64; 4],
+    /// Whether the pixels of the display are known to be slow.
+    slow_panel: bool,
+    headroom: headroom::Follower,
+    beside: beside::Beside,
+    /// What is shown in place of every frame, see [`Pipeline::show_chart`].
+    #[cfg(feature = "measure")]
+    chart: Option<Frame>,
+    /// How many refreshes later images are seen, see [`way::Way`].
+    way: u32,
+    /// The test picture is on the screen in place of what comes from the card.
+    testing: Option<MotionSpeed>,
     visible: bool,
     /// Whether the display thread draws at every refresh. If not it has to be woken.
     refreshing: bool,
@@ -349,29 +404,48 @@ pub(crate) struct Engine {
     wire: Wire,
 }
 
-/// How long the last frames were on their way here, by the stamp that the card puts on each. More than half of what the
-/// player waits for is over by then, and at 4K it is 13 ms more than at 1080p.
+/// How the last frames came here, by the stamp that the card puts on each.
 #[derive(Debug, Default)]
-struct Wire(VecDeque<u64>);
+struct Wire {
+    /// How long they were on their way. More than half of what the player waits for is over by then, and at 4K it is 13 ms more
+    /// than at 1080p.
+    took_ns: VecDeque<u64>,
+    /// The share of the signal that never came.
+    lost: f64,
+    /// Whether that is so much that the user has to know.
+    loses: bool,
+}
 
 impl Wire {
     /// About a second.
     const FRAMES: usize = 60;
     /// Below that it says nothing.
     const ENOUGH: usize = 10;
+    /// What is lost is an average over about so many frames, ten seconds at 60 Hz: one lost frame says nothing about a card.
+    const LONG: f64 = 600.0;
+    /// If more are missing in a row, the source paused, as when a game changes the resolution.
+    const PAUSE: u32 = 4;
+    /// From this share on it loses pictures, one in a hundred, and until it is half of that.
+    const LOSES: f64 = 0.01;
 
-    fn came(&mut self, frame: &Frame) {
+    /// `missing` is how many frames of the signal there were since the one before and never came.
+    fn came(&mut self, frame: &Frame, missing: u32) {
         // A frame that has no stamp says that it was made when it came.
         let took_ns = frame.arrival_ns().saturating_sub(frame.pts_ns());
         if took_ns > 0 {
-            self.0.truncate(Self::FRAMES - 1);
-            self.0.push_front(took_ns);
+            self.took_ns.truncate(Self::FRAMES - 1);
+            self.took_ns.push_front(took_ns);
         }
+        let missing = if missing < Self::PAUSE { missing } else { 0 };
+        for lost in std::iter::repeat_n(1.0, missing as usize).chain([0.0]) {
+            self.lost += (lost - self.lost) / Self::LONG;
+        }
+        self.loses = self.lost >= Self::LOSES / if self.loses { 2.0 } else { 1.0 };
     }
 
     /// The middle one, as one that was held up says nothing about the others.
     fn usual_ns(&self) -> Option<u64> {
-        let mut all: Vec<_> = self.0.iter().copied().collect();
+        let mut all: Vec<_> = self.took_ns.iter().copied().collect();
         let middle = all.len() / 2;
         (all.len() >= Self::ENOUGH).then(|| *all.select_nth_unstable(middle).1)
     }
@@ -387,6 +461,7 @@ enum Next {
         behind: u64,
         moment: f64,
         generated: bool,
+        push: Option<Pushing>,
     },
     Nothing,
 }
@@ -403,6 +478,7 @@ impl Engine {
             window: (0, 0),
             called_ns: 0,
             hold_ns: 0,
+            auto: sync::Auto::new(),
             pace: way::Pace::new(),
             halved_for_screen: false,
             cushion: way::Cushion::new(),
@@ -428,7 +504,18 @@ impl Engine {
             factor: 1,
             settings: Settings::default(),
             shown: None,
+            shown_generated: false,
             redraw: false,
+            image_ns: 0,
+            pushed: None,
+            cuts: [u64::MAX; 4],
+            slow_panel: false,
+            headroom: headroom::Follower::new(),
+            beside: beside::Beside::default(),
+            #[cfg(feature = "measure")]
+            chart: None,
+            way: 0,
+            testing: None,
             visible: true,
             refreshing: false,
             resumed: true,
@@ -436,6 +523,19 @@ impl Engine {
             overdue: 0,
             last_arrival_ns: 0,
             wire: Wire::default(),
+        }
+    }
+
+    /// Whether images wait for a refresh of the display. What has a slot always does.
+    fn is_synced(&self) -> bool {
+        // The test picture always waits for the display, or it would tear.
+        if self.testing.is_some() {
+            return true;
+        }
+        match self.settings.sync() {
+            ScreenSync::Hidup => true,
+            ScreenSync::Mati => false,
+            ScreenSync::Auto => self.scheduled || self.auto.waits(),
         }
     }
 
@@ -479,16 +579,31 @@ impl Engine {
     /// A real frame came. It is taken in now, or when it is enlarged. Returns whether the display thread has to be woken,
     /// and what is not needed any more.
     fn arrive(&mut self, frame: Frame, showing: Showing) -> (bool, Arrived) {
-        if !self.visible {
+        if !self.shows_frames() {
             return (false, (None, None));
         }
+        #[cfg(feature = "measure")]
+        let frame = match &self.chart {
+            // Only read, so several frames of one buffer do no harm.
+            Some(chart) => {
+                let buffer = objc2_core_foundation::Type::retain(chart.pixel_buffer());
+                Frame::from_pixel_buffer(buffer, frame.pts_ns(), frame.arrival_ns())
+                    .unwrap_or(frame)
+            }
+            None => frame,
+        };
         let arrival_ns = frame.arrival_ns();
+        self.beside.came(&frame);
         let coming = Coming {
             frame,
+            large: None,
             showing,
             ready_ns: arrival_ns,
         };
-        let offered = self.enlarge.offer(coming, arrival_ns);
+        // As `take_in` decides it. Only images of Apple's engine can be as large as enlarged frames.
+        let has_turn = showing.generating && self.delayed && self.ticking;
+        let is_large = self.generation.engine == FrameGenEngine::Apple;
+        let offered = self.enlarge.offer(coming, has_turn && is_large, arrival_ns);
         self.leave_out(offered.left_out, showing.interval_ns);
         let (wake, unused) = match offered.show {
             Some(coming) => self.take_in(coming),
@@ -500,7 +615,7 @@ impl Engine {
     /// The frame with this number is enlarged, or could not be.
     fn enlarged(&mut self, number: u64, made: Option<Frame>, now_ns: u64) -> (bool, Arrived) {
         let offered = self.enlarge.finished(number, made, now_ns);
-        let (wake, unused) = match offered.show.filter(|_| self.visible) {
+        let (wake, unused) = match offered.show.filter(|_| self.shows_frames()) {
             Some(coming) => self.take_in(coming),
             None => (false, None),
         };
@@ -538,8 +653,10 @@ impl Engine {
 
     /// Takes a real frame to show. Returns whether the display thread has to be woken, and what is not needed any more.
     fn take_in(&mut self, coming: Coming) -> (bool, Option<StartedOver>) {
+        let picture = coming.picture().clone();
         let Coming {
             frame,
+            large,
             showing,
             ready_ns,
         } = coming;
@@ -557,7 +674,7 @@ impl Engine {
         let wanted = plan.factor > 1 || plan.delay_refreshes > 0;
         // A delay that is not needed any more goes in steps too, or as many refreshes of the game would be left out at once.
         let late = self.scheduled && (self.eases || self.wanted > 0);
-        let leaves = !wanted && late && !paused && self.settings.is_synced();
+        let leaves = !wanted && late && !paused && self.is_synced();
         self.delayed = wanted || leaves;
         self.plain |= leaves;
         // The first one is drawn as it comes, or there would be a gap: images lead up to the second one. Without a clock
@@ -580,6 +697,7 @@ impl Engine {
             } else {
                 0
             };
+            self.lead.set_room(plan.working_refreshes);
             let lead_ns = self.lead.lead_ns().max(least);
             let placed = self
                 .schedule
@@ -591,13 +709,15 @@ impl Engine {
             let number = slot.number().max(previous.as_ref().map_or(0, |p| p.slot));
             let from = match previous {
                 Some(previous) if showing.images > 1 && in_time => {
-                    self.plan_images(previous, &frame, slot, placed.number() + 1, showing)
+                    let first = placed.number() + 1;
+                    self.plan_images(previous, (&frame, &large), slot, first, showing)
                 }
                 _ => number,
             };
             let waiting = self.pacer.len();
             let queued = Queued {
                 frame: frame.clone(),
+                large: large.clone(),
                 slot: number,
                 moment,
                 generated: false,
@@ -609,10 +729,10 @@ impl Engine {
         } else {
             self.plain |= !wanted;
             let waiting = Waiting {
-                frame: frame.clone(),
+                frame: picture,
                 moment,
                 ready_ns,
-                next_ns: ready_ns + showing.interval_ns,
+                next_ns: ready_ns + showing.every_ns,
             };
             // Two are enough to choose from, and without a clock there is no choice.
             let outdated = match self.newest.replace(waiting) {
@@ -627,6 +747,7 @@ impl Engine {
         // Only as long as it is needed: a capture device has few buffers.
         self.previous = (plan.factor > 1).then_some(Real {
             frame,
+            large,
             slot,
             moment,
         });
@@ -636,7 +757,14 @@ impl Engine {
     /// Asks the generator for the images before the real frame `b` at `real`. After one refresh to work in the first that
     /// there is time for is `first`. Returns the first slot that `b` may take when they are missing, because it is nearer
     /// to it than the frame before.
-    fn plan_images(&mut self, a: Real, b: &Frame, real: Slot, first: u64, showing: Showing) -> u64 {
+    fn plan_images(
+        &mut self,
+        a: Real,
+        (b, b_large): (&Frame, &Option<Large>),
+        real: Slot,
+        first: u64,
+        showing: Showing,
+    ) -> u64 {
         let plan = showing.plan;
         let mut from = real.number();
         let mut job = Job::new(self.epoch, a.frame, b.clone(), a.moment);
@@ -654,6 +782,7 @@ impl Engine {
             let spare_ns = spare * self.clock.period_ns();
             job.add(Planned {
                 slot,
+                until: slot.number(),
                 phase,
                 spare_ns,
                 room: Room {
@@ -665,6 +794,19 @@ impl Engine {
         }
         // While there is no generator frames pass as they are.
         if images > 0 && self.generation.is_ready() {
+            // The images are as large as the later frame. If the one before is not, as when it came the window had another size or
+            // nothing was enlarged, that is done once more for them.
+            job.large = b_large.as_ref().and_then(|b_large| {
+                let fits = |a: &Large| a.is_coming() || a.frame().is_some();
+                let of_a = a
+                    .large
+                    .filter(|a| fits(a) && a.size() == b_large.size())
+                    .or_else(|| {
+                        let (game_ns, now_ns) = (showing.game_ns, b.arrival_ns());
+                        self.enlarge.order(&job.a, game_ns, false, now_ns)
+                    });
+                Some([of_a?, b_large.clone()])
+            });
             self.tally.planned += images;
             if !self.generation.push(job) {
                 self.tally.unready += images;
@@ -672,7 +814,7 @@ impl Engine {
                 governor.pair(true, b.arrival_ns());
                 // The generator is still at an earlier one, and says nothing about its time before that is done.
                 if governor.all_or_nothing {
-                    governor.single(true, b.arrival_ns());
+                    governor.hangs(b.arrival_ns());
                 }
             }
         }
@@ -685,8 +827,8 @@ impl Engine {
         let refresh = self.clock.slot_at(first_done.saturating_sub(DOUBT_NS));
         if let Some(job) = self.generation.waiting() {
             // Only a pair that had to wait. If another one is too slow it has to be tried, to find out when it no longer is.
-            job.hopeless = job.has_waited_at(now_ns)
-                && job.images().all(|image| image.slot.number() < refresh);
+            job.hopeless =
+                job.has_waited_at(now_ns) && job.images().all(|image| image.until < refresh);
         }
         let task = self
             .generation
@@ -742,6 +884,41 @@ impl Engine {
         }
     }
 
+    /// Whether both frames of a pair are there at the size of its images. The generator has nothing else to do since `found_ns`.
+    pub(crate) fn both(&mut self, job: &Job, size: (u32, u32), found_ns: u64, now_ns: u64) -> Both {
+        let Some(large) = job.large.as_ref().filter(|_| job.epoch == self.epoch) else {
+            return Both::Never;
+        };
+        if let [Some(a), Some(b)] = large.each_ref().map(Large::frame)
+            && [a.size(), b.size()] == [size; 2]
+        {
+            self.enlarge.has_waited(now_ns.saturating_sub(found_ns));
+            return Both::There([a.clone(), b.clone()]);
+        }
+        // The last image has the most time.
+        let until = job.images().last().map_or(0, |image| image.until);
+        let latest = self.clock.ns_of(until) + DOUBT_NS;
+        // Its motion has been found, so only the drawing is still to come.
+        let latest = latest.saturating_sub(self.generation.pace.first_ns());
+        if large.iter().any(Large::is_coming) && now_ns < latest {
+            return Both::Until(latest);
+        }
+        // Without them they would be softer than the frames, and that would be seen as flicker. So the frames waited for nothing.
+        self.tally.unready += job.images().count() as u64;
+        if large.iter().any(Large::is_coming) {
+            // As with images that come too late. It is known how long they would have taken at least, so the next ones get more time.
+            let making = Making::from(job);
+            let done_ns = now_ns + self.generation.pace.first_ns();
+            for image in job.images() {
+                let slot = self.learn(&making, &image, false, job.b.arrival_ns(), done_ns);
+                self.pacer.miss(slot);
+            }
+        } else {
+            self.generation.governor.pair(true, now_ns);
+        }
+        Both::Never
+    }
+
     /// The next image of a pair to begin with, if there is one that can still be ready.
     ///
     /// If there is no time for all of them, every second one is left out before the first is begun, so that the others stay
@@ -755,13 +932,16 @@ impl Engine {
         }
         loop {
             let image = *job.images().peekable().peek()?;
-            if image.slot.number() <= self.clock.slot() {
+            let refresh = self.clock.slot();
+            // One that is late gets what is left of its time, if it can be ready for that.
+            let late = image.slot.number() <= refresh;
+            if image.until <= refresh || late && !self.can_be_shown(job, now_ns) {
                 self.tally.unready += 1;
                 let slot = self
-                    .judge_time(job.moment, &image, job.b.arrival_ns(), now_ns)
+                    .judge_time(job.moment, &image, false, job.b.arrival_ns(), now_ns)
                     .0;
                 self.pacer.miss(slot);
-            } else if !job.is_new() && !self.fits(job, 1, now_ns) {
+            } else if !job.is_new() && !self.can_be_shown(job, now_ns) {
                 // The GPU has something better to do.
                 self.tally.unready += 1;
             } else {
@@ -769,6 +949,12 @@ impl Engine {
             }
             job.leave_out();
         }
+    }
+
+    /// Whether the next image of a pair is likely to be ready before the one after it is due.
+    fn can_be_shown(&self, job: &Job, now_ns: u64) -> bool {
+        let mut done = self.generation.pace.done(job, now_ns).take(1);
+        done.all(|(image, done_ns)| done_ns <= self.clock.ns_of(image.until) + DOUBT_NS)
     }
 
     /// Whether the next `count` images of a pair are likely to be ready in time.
@@ -842,23 +1028,55 @@ impl Engine {
     /// refresh and a half is more than it can without a delay that is no longer worth it. Returns the slot, which
     /// tells the lead whether to make up for it, and the same as a value: not for that, nor for a new generator,
     /// which is slow at first.
+    ///
+    /// Where there is nothing to lower but the last image, the lead may be all that helps, and with the most there is of it an
+    /// image that is shown late takes three refreshes. Only one that is not shown at all counts for the governor then.
     fn judge_time(
         &mut self,
         pair: f64,
         image: &Planned,
+        shown: bool,
         arrival_ns: u64,
         now_ns: u64,
     ) -> (Slot, bool) {
         let took_ns = now_ns.saturating_sub(arrival_ns + image.spare_ns);
-        let slow = took_ns > self.clock.period_ns() * 3 / 2;
+        let period_ns = self.clock.period_ns();
         let governor = &mut self.generation.governor;
-        let excused = slow || governor.is_warming_up();
+        let (hopeless, slow) = if governor.all_or_nothing {
+            (took_ns > period_ns * 3, !shown)
+        } else {
+            let slow = took_ns > period_ns * 3 / 2;
+            (slow, slow)
+        };
+        let excused = hopeless || governor.is_warming_up();
         governor.image(pair, slow, now_ns);
         if excused {
             (image.slot.excused(), false)
         } else {
             (image.slot, !image.slot.held_up())
         }
+    }
+
+    /// An image was finished then, or could not have been sooner. Tells the governor and the lead. Returns the slot for the pacer.
+    fn learn(
+        &mut self,
+        job: &Making,
+        image: &Planned,
+        shown: bool,
+        arrival_ns: u64,
+        done_ns: u64,
+    ) -> Slot {
+        let (slot, counts) = self.judge_time(job.moment, image, shown, arrival_ns, done_ns);
+        if counts {
+            // An image needs more lead if its slot is too early. It needs less only as far as the plan has time
+            // for processing: what a reserve or the stutter guard adds is for something else.
+            let took_ns = done_ns as i64 - job.beat_ns as i64;
+            let period_ns = self.clock.period_ns() as i64;
+            let least = took_ns - image.room.spare_ns as i64;
+            let as_planned = took_ns - image.room.after_first_ns as i64;
+            self.lead.finished(least.max(as_planned.min(period_ns)));
+        }
+        slot
     }
 
     /// The GPU has finished an image, or failed to. Returns it if it is not needed.
@@ -879,23 +1097,16 @@ impl Engine {
         if job.epoch != self.epoch {
             return Some(frame);
         }
-        let (slot, counts) = self.judge_time(job.moment, image, frame.arrival_ns(), now_ns);
-        if counts {
-            // An image needs more lead if its slot is too early. It needs less only as far as the plan has time
-            // for processing: what a reserve or the stutter guard adds is for something else.
-            let took_ns = now_ns as i64 - job.beat_ns as i64;
-            let period_ns = self.clock.period_ns() as i64;
-            let least = took_ns - image.room.spare_ns as i64;
-            let as_planned = took_ns - image.room.after_first_ns as i64;
-            self.lead.finished(least.max(as_planned.min(period_ns)));
-        }
+        let shown = image.until > self.clock.slot();
+        let slot = self.learn(job, image, shown, frame.arrival_ns(), now_ns);
         let queued = Queued {
             frame,
+            large: None,
             slot: slot.number(),
             moment: job.moment + f64::from(image.phase),
             generated: true,
         };
-        let late = self.pacer.insert(queued, slot).err();
+        let late = self.pacer.insert(queued, slot, image.until).err();
         self.tally.unready += u64::from(late.is_some());
         late.map(|queued| queued.frame)
     }
@@ -913,7 +1124,7 @@ impl Engine {
             // Without a clock, showing an image makes room for the next one, and wakes the thread again.
             return Next::Nothing;
         }
-        if !self.settings.is_synced() {
+        if !self.is_synced() {
             return self.without_delay(u64::MAX);
         }
         match line.latch_ns.filter(|_| self.ticking) {
@@ -983,11 +1194,14 @@ impl Engine {
         }
         if !self.scheduled {
             // Frames that do not wait for the display were drawn when they came, but for one that had no room.
-            let synced = self.settings.is_synced();
+            let synced = self.is_synced();
             let next = if line.on_the_way >= way::FEWER_ON_THE_WAY || line.waits && synced {
                 Next::Nothing
             } else {
-                self.without_delay(if synced { now_ns } else { u64::MAX })
+                match self.without_delay(if synced { now_ns } else { u64::MAX }) {
+                    Next::Nothing => self.settle(now_ns, line),
+                    next => next,
+                }
             };
             return (next, skipped);
         }
@@ -1008,11 +1222,24 @@ impl Engine {
             Take::New(image) => {
                 self.tally.replaced += gone as u64 - 1;
                 let behind = self.clock.slot().saturating_sub(image.slot);
-                self.new_picture(image.frame, behind, image.moment, image.generated)
+                let frame = match &image.large {
+                    Some(large) if large.is_coming() => {
+                        self.enlarge.is_too_late(now_ns);
+                        image.frame
+                    }
+                    large => {
+                        let large = large.as_ref().and_then(Large::frame).cloned();
+                        large.unwrap_or(image.frame)
+                    }
+                };
+                self.new_picture(frame, behind, image.moment, image.generated)
             }
             Take::Repeat => {
                 self.tally.replaced += gone as u64;
-                self.same_picture()
+                match self.same_picture() {
+                    Next::Nothing => self.settle(now_ns, line),
+                    next => next,
+                }
             }
         };
         (next, skipped)
@@ -1024,27 +1251,102 @@ impl Engine {
             return self.same_picture();
         }
         self.redraw = false;
-        self.shown = Some(frame.clone());
+        let old = self.shown.replace(frame.clone());
+        let after_generated = std::mem::replace(&mut self.shown_generated, generated);
         self.shown_moment = moment;
+        let real = old.filter(|_| !generated && !after_generated);
+        let push = real.and_then(|old| self.push(old, &frame));
+        // It is drawn just before a refresh, or when it came.
+        let now_ns = self.called_ns.max(self.last_arrival_ns);
+        self.pushed = push.as_ref().map(|push| Pushed {
+            frame: push.new.clone(),
+            until_ns: now_ns + push.held_ns,
+        });
         Next::Draw {
             frame,
             new: true,
             behind,
             moment,
             generated,
+            push,
+        }
+    }
+
+    /// What the setting `response` comes to with the pictures that are shown now.
+    fn responds(&self) -> Responds {
+        let strength = Strength::of(self.settings.response, self.slow_panel);
+        self.rhythm().responds(strength)
+    }
+
+    /// How pictures come to the screen now.
+    fn rhythm(&self) -> Rhythm {
+        Rhythm {
+            scheduled: self.scheduled,
+            image_ns: self.image_ns,
+            period_ns: self.clock.period_ns(),
+            way: self.way,
+            synced: self.is_synced(),
+        }
+    }
+
+    /// How to push the picture that comes after `old`, both of them real. Not at all if there is no motion from one to the
+    /// other.
+    fn push(&self, old: Frame, new: &Frame) -> Option<Pushing> {
+        let strength = Strength::of(self.settings.response, self.slow_panel)?;
+        let fits = old.size() == new.size() && old.levels() == new.levels();
+        // Also one between them that was left out.
+        let is_between = |cut: &u64| (old.arrival_ns() + 1..=new.arrival_ns()).contains(cut);
+        let is_cut = self.cuts.iter().any(is_between);
+        (fits && !is_cut && self.responds() == Responds::On).then(|| Pushing {
+            old,
+            new: new.clone(),
+            strength,
+            held_ns: self.rhythm().held_ns(),
+        })
+    }
+
+    /// Nothing new comes at this refresh, and there is room for a picture. If the one on the screen is pushed and was meant to
+    /// be there no longer than until now, it is drawn once more as it is: the pixels would end up too far otherwise. That is
+    /// so when the game or the signal stands still, between the frames of a slow signal, and when a schedule begins.
+    fn settle(&mut self, now_ns: u64, line: Line) -> Next {
+        let period_ns = self.clock.period_ns();
+        let is_over = |pushed: &mut Pushed| now_ns + period_ns / 2 >= pushed.until_ns;
+        // No frame may come later for this. In a schedule there has to be room for the next image as well. Without delay a
+        // frame may come at any time, so either it is not due yet for more than a refresh, or it is missing.
+        let next_ns = self.last_arrival_ns + self.image_ns;
+        let is_free = if self.scheduled {
+            !line.waits && line.on_the_way + 1 < self.pace.on_the_way()
+        } else {
+            self.newest.is_none()
+                && (now_ns + period_ns + JITTER_NS <= next_ns || now_ns >= next_ns + period_ns / 2)
+        };
+        match self.pushed.take_if(|pushed| is_free && is_over(pushed)) {
+            Some(pushed) => Next::Draw {
+                frame: pushed.frame,
+                new: false,
+                behind: 0,
+                moment: self.shown_moment,
+                generated: false,
+                push: None,
+            },
+            None => Next::Nothing,
         }
     }
 
     /// It stays on the screen by itself, unless it has to look different.
     fn same_picture(&mut self) -> Next {
         match &self.shown {
-            Some(frame) if std::mem::take(&mut self.redraw) => Next::Draw {
-                frame: frame.clone(),
-                new: false,
-                behind: 0,
-                moment: self.shown_moment,
-                generated: false,
-            },
+            Some(frame) if std::mem::take(&mut self.redraw) => {
+                self.pushed = None;
+                Next::Draw {
+                    frame: frame.clone(),
+                    new: false,
+                    behind: 0,
+                    moment: self.shown_moment,
+                    generated: false,
+                    push: None,
+                }
+            }
             _ => Next::Nothing,
         }
     }
@@ -1053,6 +1355,8 @@ impl Engine {
     fn wants_refreshes(&mut self, now_ns: u64) -> bool {
         let idle = self.pacer.is_empty()
             && !self.redraw
+            && self.pushed.is_none()
+            && self.testing.is_none()
             && now_ns.saturating_sub(self.last_arrival_ns) > IDLE_NS;
         // Also without delay. Only so it is known what the display has taken, and it stays at its highest rate: without
         // the link a display with 120 Hz went down to 60 for 60 fps, where the way to the screen takes twice as long.
@@ -1082,16 +1386,22 @@ impl Engine {
         self.pace = way::Pace::new();
         self.halved_for_screen = false;
         self.cushion = way::Cushion::new();
+        self.auto = sync::Auto::new();
+    }
+
+    /// How a picture looks that is drawn now, and whether it goes into an image with room above white.
+    fn look(&self, now_ns: u64) -> (Look, bool) {
+        self.headroom.look(Look::from(&self.settings), now_ns)
     }
 
     /// Whether images are drawn when their frame comes, and handed over at the last moment before a refresh.
     fn holds_images(&self) -> bool {
-        self.hold_ns > 0 && !self.scheduled && self.ticking && !self.settings.is_synced()
+        self.hold_ns > 0 && !self.scheduled && self.ticking && !self.is_synced()
     }
 
     /// Whether something waits for `woken`, and not for the next refresh.
     fn is_waiting(&self) -> bool {
-        let at_once = !self.ticking || !self.settings.is_synced();
+        let at_once = !self.ticking || !self.is_synced();
         !self.scheduled && at_once && (self.newest.is_some() || self.redraw)
     }
 
@@ -1103,7 +1413,7 @@ impl Engine {
 
     fn apply(&mut self, settings: &Settings) -> bool {
         let same = Look::from(settings) == Look::from(&self.settings);
-        let kind = |s: &Settings| (s.mode, s.output, s.is_synced());
+        let kind = |s: &Settings| (s.mode, s.output, s.sync());
         if kind(settings) != kind(&self.settings) {
             self.start_afresh();
         }
@@ -1118,10 +1428,55 @@ impl Engine {
     fn show(&mut self, visible: bool) -> Option<Unused> {
         self.visible = visible;
         self.start_afresh();
-        (!visible).then(|| self.clear())
+        (!visible).then(|| {
+            self.pushed = None;
+            self.clear()
+        })
     }
 
-    /// Lets go of all frames and forgets how they came.
+    /// Whether frames that come are for the screen.
+    fn shows_frames(&self) -> bool {
+        self.visible && self.testing.is_none()
+    }
+
+    /// Opens the test picture, or leaves it.
+    fn test(&mut self, speed: Option<MotionSpeed>) -> Option<Unused> {
+        let same = self.testing.is_some() == speed.is_some();
+        self.testing = speed;
+        (!same).then(|| {
+            // It has nothing to do with the game, neither its picture nor how fast this Mac was.
+            self.pushed = None;
+            self.start_afresh();
+            self.clear()
+        })
+    }
+
+    /// The test picture for the refresh of `latch_ns`: what it is made for, and the number of the refresh. `None` if there is no
+    /// room for another image. The lanes go by the refreshes, so then they are where they should be at the next one.
+    fn test_picture(
+        &mut self,
+        latch_ns: u64,
+        line: Line,
+        size: (u32, u32),
+    ) -> Option<(Setup, u64)> {
+        let speed = self.testing.filter(|_| self.visible)?;
+        _ = self.clock.tick(latch_ns);
+        (self.ticking, self.called_ns) = (true, latch_ns);
+        let measured = (1e9 / self.clock.period_ns() as f64).round() as u32;
+        let setup = Setup {
+            size,
+            hz: motiontest::usual_rate(measured, self.display.hz),
+            speed,
+            // Without one there would be nothing to compare.
+            strength: Strength::of(self.settings.response, self.slow_panel)
+                .unwrap_or(Strength::RINGAN),
+        };
+        let has_room = line.on_the_way < way::MAX_ON_THE_WAY && !line.waits;
+        has_room.then(|| (setup, self.clock.slot()))
+    }
+
+    /// Lets go of all frames and forgets how they came. Only a picture that is pushed stays until it is drawn as it is, because
+    /// it may be the last one for a while.
     fn clear(&mut self) -> Unused {
         self.redraw = false;
         self.wire = Wire::default();
@@ -1151,7 +1506,7 @@ impl Pipeline {
         layer.setMaximumDrawableCount(way::MAX_ON_THE_WAY);
         // Costs an image at worst. Without it the display thread could wait for ever.
         layer.setAllowsNextDrawableTimeout(true);
-        layer.setDisplaySyncEnabled(Settings::default().is_synced());
+        layer.setDisplaySyncEnabled(Engine::new().is_synced());
         // SAFETY: a constant that CoreGraphics defines.
         let srgb = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }));
         layer.setColorspace(srgb.as_deref());
@@ -1173,6 +1528,54 @@ impl Pipeline {
             _generator: generator,
             _enlarger: enlarger,
         })
+    }
+
+    /// Whether the pixels of the display with the window are slow, see [`crate::is_slow_panel`]. For the setting `response`, which
+    /// goes by this if it is left to the app.
+    pub fn set_slow_panel(&self, slow: bool) {
+        self.shared.engine().slow_panel = slow;
+    }
+
+    /// The levels of the picture on the screen. `None` before the first.
+    pub fn levels(&self) -> Option<crate::Levels> {
+        self.shared.engine().shown.as_ref().map(Frame::levels)
+    }
+
+    /// What the setting `response` does at the moment, so that the panel can say so where that is nothing.
+    pub fn responds(&self) -> Responds {
+        self.shared.engine().responds()
+    }
+
+    /// Shows the test picture "Tes gerak" in place of the game: lanes with 30, 60 and 120 new pictures per second that move
+    /// equally fast. `None` leaves it, and another speed changes it, at any time. It needs no card and no frames, but a picture
+    /// that is visible, see [`Pipeline::set_visible`] and [`Pipeline::rest`]. Until it is left nothing else is drawn.
+    pub fn test_motion(&self, speed: Option<MotionSpeed>) {
+        let mut engine = self.shared.engine();
+        let unused = engine.test(speed);
+        let synced = engine.is_synced();
+        drop(engine);
+        let changed = unused.is_some();
+        drop(unused);
+        if changed {
+            self.shared.meter().reset();
+            self.settle(Duration::from_nanos(SETTLE_NS));
+        }
+        wait_for_refreshes(&self.layer, synced);
+        self.shared.wake(changed);
+    }
+
+    /// Shows the picture twice, to compare: on the right what this app makes of the game, on the left the last frame that was
+    /// shown as the card sent it, so without generated images, enlarged as macOS itself enlarges a video, with the right levels
+    /// and without any setting of the picture. Both halves have the same place, the middle half of the picture at its usual
+    /// size, and the same moment of the game. Between them is a thin line. Nothing waits for it. It may be switched at any time
+    /// and begins with the next frame that comes, also while the game stands still.
+    pub fn compare(&self, on: bool) {
+        let mut engine = self.shared.engine();
+        let unused = engine.beside.switch(on);
+        let wake = engine.redraw();
+        drop(engine);
+        drop(unused);
+        self.shared.wake(wake);
     }
 
     /// Connects the display. `make` creates the display link of the view that shows the layer, for this target
@@ -1198,10 +1601,13 @@ impl Pipeline {
 
     /// Takes over all settings, at the next refresh.
     pub fn apply(&self, settings: &Settings) {
-        if self.layer.displaySyncEnabled() != settings.is_synced() {
-            self.layer.setDisplaySyncEnabled(settings.is_synced());
-        }
-        let wake = self.shared.engine().apply(settings);
+        let mut engine = self.shared.engine();
+        let wake = engine.apply(settings);
+        let synced = engine.is_synced();
+        let asks = engine.headroom.asks(Look::from(settings), now_ns());
+        drop(engine);
+        headroom::ask(&self.layer, asks);
+        wait_for_refreshes(&self.layer, synced);
         self.shared.wake(wake);
     }
 
@@ -1210,12 +1616,6 @@ impl Pipeline {
     #[cfg(feature = "measure")]
     pub fn hold_until(&self, before_refresh: Duration) {
         self.shared.engine().hold_ns = before_refresh.as_nanos() as u64;
-    }
-
-    /// Whether the left half of the window shows what the card sends, for the user to compare.
-    pub fn compare(&self, on: bool) {
-        self.shared.comparing.store(on, Relaxed);
-        self.shared.wake(true);
     }
 
     /// Where frames go. Use one at a time.
@@ -1244,8 +1644,8 @@ impl Pipeline {
             engine.generation.is_unavailable(),
         );
         let upscale_ms = engine.enlarge.waits_ns() as f32 / 1e6;
-        let upscale_slow = engine.enlarge.is_too_slow(now_ns());
-        let unsynced = !engine.settings.is_synced();
+        let upscale_slow = engine.enlarge.is_beyond_this_mac(now_ns());
+        let unsynced = !engine.is_synced();
         drop(engine);
         let stats = snapshot.stats();
         let generating = unavailable.then_some(Trouble::Generating);
@@ -1264,6 +1664,11 @@ impl Pipeline {
     pub fn before_app_ms(&self) -> Option<f32> {
         let usual_ns = self.shared.engine().wire.usual_ns();
         usual_ns.map(|ns| ns as f32 / 1e6)
+    }
+
+    /// How many of a hundred frames of the signal the card lost in the last seconds, by its stamps. 0 if it has none.
+    pub fn lost_by_card_pct(&self) -> f32 {
+        (100.0 * self.shared.engine().wire.lost) as f32
     }
 
     pub fn totals(&self) -> Totals {
@@ -1300,9 +1705,28 @@ impl Pipeline {
             return;
         }
         let unused = engine.show(visible);
+        // Frames wake the display thread, but there may be none.
+        let wake = visible && engine.testing.is_some();
         drop(engine);
         drop(unused);
         self.shared.meter().visible(visible, now_ns());
+        self.shared.wake(wake);
+    }
+
+    /// How much light above white the display with the window has, for the setting `glow`. Say it when that, the screen or its
+    /// settings change, and once a second as long as this returns `true`: this also has macOS make room for it, and tells it when
+    /// that is not needed any more.
+    pub fn set_headroom(&self, room: Headroom) -> bool {
+        let now_ns = now_ns();
+        let mut engine = self.shared.engine();
+        let changed = engine.headroom.follow(room, now_ns);
+        let wanted = Look::from(&engine.settings);
+        let asks = engine.headroom.asks(wanted, now_ns);
+        let wake = changed && asks.is_some() && engine.redraw();
+        drop(engine);
+        headroom::ask(&self.layer, asks);
+        self.shared.wake(wake);
+        asks.is_some()
     }
 
     /// The window is changing for about this long. What is lost meanwhile is counted apart.
@@ -1347,6 +1771,17 @@ impl Pipeline {
         &self.gpu
     }
 
+    /// Makes the images of this size from now on, whatever the window has, and shows a chart for it in place of every frame, or the
+    /// frames themselves without one. For the panel's own size in fullscreen: see chart.rs. Ends with the next [`Pipeline::resize`],
+    /// but for the chart.
+    #[cfg(feature = "measure")]
+    pub fn show_chart(&self, size: (u32, u32), chart: bool) -> Result<(), MediaError> {
+        let chart = chart.then(|| crate::chart::chart(size)).transpose()?;
+        self.shared.engine().chart = chart;
+        self.resize(size.0.into(), size.1.into());
+        Ok(())
+    }
+
     /// Follows the size of the window, in pixels.
     pub fn resize(&self, w: f64, h: f64) {
         if w < 1.0 || h < 1.0 {
@@ -1368,6 +1803,13 @@ impl Pipeline {
     }
 }
 
+/// Whether the images that the layer gets from now on change between two refreshes of the display.
+fn wait_for_refreshes(layer: &CAMetalLayer, synced: bool) {
+    if layer.displaySyncEnabled() != synced {
+        layer.setDisplaySyncEnabled(synced);
+    }
+}
+
 type OnPresented = RcBlock<dyn Fn(NonNull<ProtocolObject<dyn MTLDrawable>>)>;
 
 /// The display thread's part.
@@ -1380,8 +1822,8 @@ struct Screen {
     on_presented: OnPresented,
     /// An image that waits for the moment to hand it over.
     held: RefCell<Option<Held>>,
-    /// The last frame of the game that was shown, while two halves are compared.
-    real: RefCell<Option<Frame>>,
+    /// "Tes gerak", while it is open.
+    test: Option<TestPicture>,
 }
 
 /// See [`Pipeline::hold_until`].
@@ -1397,6 +1839,8 @@ unsafe impl Send for Screen {}
 
 /// What to draw.
 struct Picture {
+    /// For the left half, while two are compared.
+    before: Option<Frame>,
     frame: Frame,
     /// What has enlarged it.
     enlarged: Option<UpscaleEngine>,
@@ -1407,6 +1851,11 @@ struct Picture {
     /// The last moment to draw for the refresh it is for, 0 if that is not known.
     latch_ns: u64,
     look: Look,
+    /// It goes into an image with room above white.
+    bright: bool,
+    /// It changes the picture between two refreshes of the display.
+    synced: bool,
+    push: Option<Pushing>,
     /// macOS gets it only just before the refresh.
     held: bool,
 }
@@ -1422,18 +1871,20 @@ impl Shared {
         let (wake, unused) = self.engine().enlarged(number, made, now_ns);
         drop(unused);
         self.enlarging.notify_one();
+        // A pair may wait for it.
+        self.work.notify_one();
         self.wake(wake);
     }
 
     fn picture(&self, event: Event, now_ns: u64) -> Option<Picture> {
-        let (next, look, latch_ns) = match event {
+        let (next, (look, bright), latch_ns) = match event {
             Event::Woken => {
                 let meter = self.meter();
                 let line = meter.line(meter.next_latch(now_ns), now_ns);
                 drop(meter);
                 let mut engine = self.engine();
                 let next = engine.woken(line);
-                (next, Look::from(&engine.settings), line.latch_ns)
+                (next, engine.look(now_ns), line.latch_ns)
             }
             Event::Refresh { next_ns } => {
                 // Not the time it is now, which jitters.
@@ -1444,7 +1895,7 @@ impl Shared {
                 drop(meter);
                 let mut engine = self.engine();
                 let (next, skipped) = engine.refresh(latch_ns, line);
-                let (look, period_ns) = (Look::from(&engine.settings), engine.clock.period_ns());
+                let (look, period_ns) = (engine.look(now_ns), engine.clock.period_ns());
                 drop(engine);
                 let mut meter = self.meter();
                 meter.skipped(skipped);
@@ -1459,13 +1910,15 @@ impl Shared {
             behind,
             moment,
             generated,
+            push,
         } = next
         else {
             return None;
         };
-        let engine = self.engine();
+        let mut engine = self.engine();
+        let synced = engine.is_synced();
         let due = match event {
-            _ if !engine.settings.is_synced() => Due::Unsynced,
+            _ if !synced => Due::Unsynced,
             Event::Woken => Due::AtOnce,
             Event::Refresh { next_ns } => Due::Scheduled { next_ns, behind },
         };
@@ -1475,17 +1928,23 @@ impl Shared {
             moment,
             generated,
         });
+        let real = new.as_ref().is_some_and(|new| !new.generated);
+        let before = engine.beside.next(&frame, real);
         let enlarged = engine.enlarge.made_by(frame.size());
         let fast = engine.enlarge.before_drawing(frame.size(), now_ns);
         let held = engine.holds_images();
         drop(engine);
         Some(Picture {
+            before,
             enlarged,
             fast,
             frame,
             new,
             latch_ns: latch_ns.unwrap_or(0),
             look,
+            bright,
+            synced,
+            push,
             held,
         })
     }
@@ -1496,6 +1955,7 @@ impl Shared {
         let (load, way) = (meter.screen(), meter.way);
         drop(meter);
         let mut engine = self.engine();
+        engine.way = way.refreshes();
         if engine.pace.follow(&way, now_ns) {
             engine.generation.governor.another_pace();
         }
@@ -1519,27 +1979,52 @@ impl Shared {
 
     /// The display showed a drawable, or never will if `at_ns` is 0.
     fn presented(&self, drawable: usize, at_ns: u64) {
-        self.meter().presented(drawable, at_ns);
-        let waiting = self.engine().is_waiting();
+        let mut meter = self.meter();
+        let before = meter.totals;
+        meter.presented(drawable, at_ns);
+        let torn = sync::is_torn(&before, &meter.totals);
+        drop(meter);
+        let mut engine = self.engine();
+        if let Some(torn) = torn {
+            engine.auto.seen(torn, at_ns);
+        }
+        let waiting = engine.is_waiting();
+        drop(engine);
         self.wake(waiting);
     }
 }
 
-/// Draws on the screen's queue, which is not ordered with the one that fills frames: see [`Gpu::screen_buffer`].
+/// Draws on the screen's queue, which is not ordered with the one that fills frames: see [`Gpu::screen_buffer`]. With a frame
+/// `before` that is on the left half, see [`Pipeline::compare`].
 fn draw_to_screen(
     gpu: &Gpu,
     renderer: &Renderer,
-    (before, frame): (Option<Frame>, Frame),
+    (before, frame, push): (Option<Frame>, Frame, Option<Pushing>),
     target: &ProtocolObject<dyn MTLTexture>,
     look: &Look,
     present: impl FnOnce(&ProtocolObject<dyn MTLCommandBuffer>),
     done: impl FnOnce(Result<Duration, MediaError>) + Send + 'static,
 ) -> Result<(), MediaError> {
-    let commands = gpu.screen_buffer(&frame)?;
-    renderer.draw_beside(&commands, before.as_ref(), &frame, target, look)?;
+    // All of them have to be complete, so it waits for the one that is filled last.
+    let others = push.iter().flat_map(|push| [&push.old, &push.new]);
+    let last = others.chain(&before).chain([&frame]);
+    let last = last.max_by_key(|frame| frame.filled());
+    let commands = gpu.screen_buffer(last.unwrap_or(&frame))?;
+    let pushed = push.as_ref().map(|push| Push {
+        old: &push.old,
+        new: &push.new,
+        strength: push.strength,
+        held_ns: push.held_ns,
+    });
+    match &before {
+        Some(before) => {
+            renderer.draw_beside(&commands, before, &frame, target, look, pushed.as_ref())?;
+        }
+        None => renderer.draw_pushed(&commands, &frame, target, look, pushed.as_ref())?,
+    }
     present(&commands);
     // Holds the frames until the screen has read them.
-    gpu.commit_then(&commands, (before, frame), done);
+    gpu.commit_then(&commands, (before, frame, push), done);
     Ok(())
 }
 
@@ -1567,7 +2052,7 @@ impl Screen {
             shared,
             on_presented,
             held: RefCell::default(),
-            real: RefCell::default(),
+            test: None,
         }
     }
 
@@ -1581,6 +2066,15 @@ impl Screen {
     }
 
     fn show(&mut self, event: Event) -> bool {
+        let testing = self.shared.engine().testing.is_some();
+        if testing || self.test.is_some() {
+            if self.show_test(event, testing).is_err() {
+                self.shared.meter().undrawn(now_ns());
+            }
+            if testing {
+                return self.shared.comes_back(now_ns());
+            }
+        }
         if let Event::Refresh { next_ns } = event {
             // A frame that is shown without delay does not wait for that. The sooner it is drawn, the surer it is seen at
             // this refresh.
@@ -1602,6 +2096,68 @@ impl Screen {
         }
     }
 
+    /// The test picture at this refresh, or a black one when it is left: the last one would stay if no frame comes.
+    fn show_test(&mut self, event: Event, testing: bool) -> Result<(), MediaError> {
+        if !testing {
+            self.test = None;
+            return self.draw_test(0, 0);
+        }
+        let Event::Refresh { next_ns } = event else {
+            return Ok(());
+        };
+        let latch_ns = next_ns.saturating_sub(self.shared.meter().ahead_ns);
+        display::wait_until(latch_ns, || ());
+        let mut meter = self.shared.meter();
+        meter.refresh(latch_ns);
+        let line = meter.line(Some(latch_ns), now_ns());
+        drop(meter);
+        let size = self.layer.drawableSize();
+        let size = (size.width as u32, size.height as u32);
+        let mut engine = self.shared.engine();
+        let next = engine.test_picture(latch_ns, line, size);
+        let period_ns = engine.clock.period_ns();
+        drop(engine);
+        self.shared.meter().period_ns = period_ns;
+        let Some((setup, refresh)) = next else {
+            return Ok(());
+        };
+        if !self.test.as_ref().is_some_and(|test| test.is_for(setup)) {
+            self.test = Some(TestPicture::new(setup)?);
+        }
+        self.draw_test(refresh, latch_ns)
+    }
+
+    /// Draws the test picture, and only black if there is none.
+    fn draw_test(&self, refresh: u64, latch_ns: u64) -> Result<(), MediaError> {
+        headroom::set_format(&self.layer, false);
+        let drawable = self
+            .layer
+            .nextDrawable()
+            .ok_or(MediaError::Create("drawable"))?;
+        let id = drawable.drawableID();
+        let (tiles, frames) = match &self.test {
+            Some(test) => (test.tiles(refresh), test.frames()),
+            None => {
+                let black = Frame::from_nv12(2, 2, &[16, 16, 16, 16, 128, 128], 0, 0)?;
+                (Vec::new(), [black.clone(), black])
+            }
+        };
+        let commands = self.gpu.screen_buffer(&frames[0])?;
+        let texture = drawable.texture();
+        self.renderer.draw_tiles(&commands, &texture, &tiles)?;
+        self.shared.meter().presenting(id, None, latch_ns, now_ns());
+        // SAFETY: Metal copies the block, which is Send and Sync.
+        unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&self.on_presented)) };
+        commands.presentDrawable(ProtocolObject::from_ref(&*drawable));
+        let shared = self.shared.clone();
+        self.gpu
+            .commit_then(&commands, frames, move |time| match time {
+                Ok(time) => shared.meter().drawn(id, time.as_nanos() as u64, now_ns()),
+                Err(_) => shared.meter().failed(id),
+            });
+        Ok(())
+    }
+
     /// Hands over the image that waits for this moment. One that is not drawn yet would change the picture in the middle
     /// of a refresh, so it waits for the next one.
     fn hand_over(&self) {
@@ -1620,30 +2176,26 @@ impl Screen {
         }
     }
 
-    /// What the left half shows, while two halves are compared: the game as the card sends it.
-    fn beside(&self, picture: &Picture) -> Option<Frame> {
-        if !self.shared.comparing.load(Relaxed) {
-            self.real.take();
-            return None;
-        }
-        if picture.new.as_ref().is_some_and(|new| !new.generated) {
-            self.real.replace(Some(picture.frame.clone()));
-        }
-        self.real.borrow().clone()
-    }
-
     fn draw(&self, picture: Picture) -> Result<(), MediaError> {
-        let before = self.beside(&picture);
         // First, so that the GPU does it while this waits.
         let Picture {
+            before,
             frame,
             enlarged,
             new,
             latch_ns,
             look,
+            bright,
+            synced,
+            push,
             held,
             ..
         } = self.shared.enlarge_now(picture);
+        wait_for_refreshes(&self.layer, synced);
+        headroom::set_format(&self.layer, bright);
+        if bright {
+            self.shared.engine().headroom.drew(now_ns());
+        }
         // Waits if all of them are on their way or on the screen, so nothing may be locked here: only this thread
         // stands still. Without one after a second it gives up.
         let asked_ns = now_ns();
@@ -1660,7 +2212,7 @@ impl Screen {
         draw_to_screen(
             &self.gpu,
             &self.renderer,
-            (before, frame),
+            (before, frame, push),
             &texture,
             &look,
             |commands| {
@@ -1699,9 +2251,13 @@ struct Sink {
     signal_hz: u32,
     /// What the listener knows.
     told: Option<Condition>,
-    /// Frames since the last one that was passed on, and between that and the one before.
+    /// Frames of the signal since the last one that was passed on, and between that and the one before. Those that never came
+    /// count as well.
     since: u32,
     last_since: u32,
+    /// The card's stamp on the latest frame, and how many it made just before that one which never came.
+    stamp_ns: Option<u64>,
+    missing: u32,
 }
 
 /// Nominal time between new frames at this rate. 0 if it is not known.
@@ -1763,7 +2319,37 @@ impl Sink {
             told: None,
             since: 0,
             last_since: 0,
+            stamp_ns: None,
+            missing: 0,
         }
+    }
+
+    /// Counts the frames that the card made since the last one that came. Only its stamps tell: a frame that was held up on its
+    /// way comes just as late as one after another that was lost.
+    fn count(&mut self, frame: &Frame) {
+        // Without a stamp a frame says that it was made when it came.
+        let stamp = Some(frame.pts_ns()).filter(|ns| *ns < frame.arrival_ns());
+        let before = std::mem::replace(&mut self.stamp_ns, stamp);
+        let period_ns = 1_000_000_000 / u64::from(self.signal_hz);
+        let made = match (before, stamp) {
+            (Some(before), Some(now)) => (now.saturating_sub(before) + period_ns / 2) / period_ns,
+            _ => 1,
+        };
+        self.missing = made.clamp(1, 1 << 16) as u32 - 1;
+        self.since += self.missing + 1;
+    }
+
+    /// How many frames of the signal before this one the game had the new picture that it shows. If the frame before was
+    /// lost, and one of this game was due by then, that one showed it first.
+    fn shown_before(&self, rate: ContentRate) -> u32 {
+        let content_ns = nominal_ns(rate);
+        let each = match 1_000_000_000_u64.checked_div(content_ns) {
+            Some(fps) if self.signal_hz.is_multiple_of(fps as u32) => self.signal_hz / fps as u32,
+            _ => return 0,
+        };
+        let before = self.since % each;
+        let due = before <= self.missing && self.since > each;
+        if due { before } else { 0 }
     }
 
     /// Tells the listener if something changed. Called for every frame, so that nobody has to look by a timer.
@@ -1790,7 +2376,8 @@ pub fn plan_input(
     // In Direct a reserve would only make frames later, but for those that AI enlarges, which takes now less than a refresh and
     // now more.
     let direct = settings.mode == FrameGenMode::Direct;
-    let spare = settings.is_synced() && (!direct || holds);
+    // With one an image has a slot, and then Auto waits for the display as well.
+    let spare = settings.sync() != ScreenSync::Mati && (!direct || holds);
     PlanInput {
         mode: settings.mode,
         rate,
@@ -1826,15 +2413,23 @@ impl FrameSink for Sink {
             self.reset(frame.size(), self.signal_hz);
         }
         let arrival_ns = frame.arrival_ns();
+        self.count(&frame);
         let reading = self.cadence.read(change);
         {
             let mut meter = self.shared.meter();
             meter.arrived(arrival_ns);
+            meter.stamped(frame.pts_ns(), arrival_ns);
             meter.checked(now_ns().saturating_sub(arrival_ns));
             meter.judged(arrival_ns, change, reading);
         }
         let mut engine = self.shared.engine();
-        engine.wire.came(&frame);
+        engine.wire.came(&frame, self.missing);
+        // Also of a frame that is not shown: the next one belongs to the new scene all the same.
+        let points = ChangeMeter::grid_points(self.size.0, self.size.1);
+        if response::is_cut(&change, points) {
+            engine.cuts.rotate_right(1);
+            engine.cuts[0] = arrival_ns;
+        }
         self.cadence.set_override(engine.settings.content);
         let (display_hz, _unused) = engine.display_hz(arrival_ns);
         let settings = &engine.settings;
@@ -1874,7 +2469,7 @@ impl FrameSink for Sink {
         // Already when the rate is seen, a second before the plan is for it: making a generator takes a while.
         let soon = GenPlan::new(input.mode, input.rate, input.output, input.display_hz)
             .within(input.able, display_hz);
-        if (soon.factor > 1 || plan.factor > 1 && certain) && engine.visible {
+        if (soon.factor > 1 || plan.factor > 1 && certain) && engine.shows_frames() {
             engine.generation.want(frame.size(), arrival_ns);
         }
         if reading.is_new {
@@ -1892,43 +2487,57 @@ impl FrameSink for Sink {
         } else {
             plan
         };
-        self.since += 1;
         // Without delay duplicates are shown as well: a small change between them, as in a menu, must not be lost.
         // In a schedule they would take the slots of the images between new frames.
         if self.since < plan.keep_every || generating && !reading.is_new {
+            let wake = engine.beside.repeated(&frame) && engine.redraw();
             engine_work(&self.shared, engine, arrival_ns);
+            self.shared.wake(wake);
             self.tell();
             return;
         }
+        let before = if generating {
+            self.shown_before(reading.rate)
+        } else {
+            0
+        };
+        self.since -= before;
         let (interval_ns, plausible) = self.interval_ns(reading.rate);
-        (self.last_since, self.since) = (self.since, 0);
+        (self.last_since, self.since) = (self.since, before);
         let images = if generating && certain && plausible {
             stretched_images(&plan, interval_ns, nominal_ns(reading.rate))
         } else {
             1
         };
-        let period_ns = engine.clock.period_ns();
+        // Of the images between two frames each has its turn.
+        let image_ns = if images > 1 {
+            u64::from(plan.refreshes_per_image) * engine.clock.period_ns()
+        } else {
+            interval_ns
+        };
+        engine.image_ns = image_ns;
         let every_ns = u64::from(plan.keep_every) * 1_000_000_000 / u64::from(self.signal_hz);
         let spec = enlarge::Spec::new(&engine.settings, frame.size(), engine.window, every_ns);
+        // Images of our own engine are never larger than the frames, so all of them have to be enlarged right before they are drawn.
+        let is_large = !generating || engine.generation.engine == FrameGenEngine::Apple;
+        let spec = spec.filter(|spec| is_large || spec.engine == UpscaleEngine::Fast);
         engine.enlarge.want(spec, arrival_ns);
         let (wake, _unused_too) = engine.arrive(
             frame,
             Showing {
                 plan,
                 interval_ns,
+                every_ns,
                 game_ns: nominal_ns(reading.rate).max(interval_ns),
                 images,
                 generating,
                 // Never to the last bit: a card adds noise to every frame.
                 same: !reading.is_new,
+                sure: self.cadence.tells_repeats(),
             },
         );
         engine_work(&self.shared, engine, arrival_ns);
-        self.shared.meter().interval_ns = if images > 1 {
-            u64::from(plan.refreshes_per_image) * period_ns
-        } else {
-            interval_ns
-        };
+        self.shared.meter().interval_ns = image_ns;
         self.shared.wake(wake);
         self.tell();
     }
@@ -1938,18 +2547,20 @@ impl FrameSink for Sink {
         self.signal_hz = signal_hz.max(1);
         self.cadence = Cadence::new(signal_hz, ChangeMeter::grid_points(size.0, size.1));
         self.selector = PlanSelector::new();
-        self.since = 0;
+        (self.since, self.stamp_ns) = (0, None);
         let unused = self.shared.engine().clear();
         drop(unused);
         self.shared.meter().reset();
     }
 }
 
+mod beside;
 pub(crate) mod enlarge;
 #[cfg(test)]
 mod screen_tests;
 #[cfg(test)]
 mod simulation;
+mod sync;
 pub(crate) mod way;
 #[cfg(test)]
 mod tests {
@@ -1985,10 +2596,12 @@ mod tests {
         Showing {
             plan,
             interval_ns,
+            every_ns: interval_ns,
             game_ns: interval_ns,
             images: 1,
             generating: false,
             same: false,
+            sure: true,
         }
     }
 
@@ -2032,7 +2645,7 @@ mod tests {
         let mut engine = Engine::new();
         let come = |engine: &mut Engine, took_ns| {
             let frame = Frame::from_nv12(16, 16, &[128; 384], START, START + took_ns).unwrap();
-            engine.wire.came(&frame);
+            engine.wire.came(&frame, 0);
             engine.wire.usual_ns()
         };
         for _ in 0..9 {
@@ -2050,6 +2663,49 @@ mod tests {
         assert_eq!(engine.wire.usual_ns(), Some(31 * MS));
         drop(engine.clear());
         assert_eq!(engine.wire.usual_ns(), None);
+    }
+
+    #[test]
+    fn what_a_card_loses_is_counted_and_a_pause_is_not() {
+        let frame = Frame::from_nv12(16, 16, &[128; 384], START, START + MS).unwrap();
+        let lost_pct = |missing: &dyn Fn(u32) -> u32, seconds: u32| {
+            let mut wire = Wire::default();
+            for i in 0..60 * seconds {
+                wire.came(&frame, missing(i));
+            }
+            100.0 * wire.lost
+        };
+        // One a second, as measured at 2560 x 1440: known after ten seconds.
+        let each_second = |i: u32| u32::from(i % 59 == 58);
+        assert!((0.9..1.2).contains(&lost_pct(&each_second, 10)));
+        assert!((1.5..1.9).contains(&lost_pct(&each_second, 60)));
+        assert_eq!(lost_pct(&|_| 0, 60), 0.0);
+        // Three at once, and a game that changes the resolution.
+        assert!(lost_pct(&|i| if i == 590 { 3 } else { 0 }, 10) < 0.6);
+        assert_eq!(lost_pct(&|i| if i % 60 == 59 { 90 } else { 0 }, 60), 0.0);
+    }
+
+    /// One that is lost now and then says nothing about a card, and a note that comes and goes would disturb more than the losses.
+    #[test]
+    fn a_card_loses_pictures_only_if_it_does_so_all_the_time() {
+        let frame = Frame::from_nv12(16, 16, &[128; 384], START, START + MS).unwrap();
+        let mut wire = Wire::default();
+        // What is said after so many seconds with one lost for `each` that came, and how often that changed meanwhile.
+        let mut said = |seconds: u32, each: u32| {
+            let mut changes = 0;
+            for i in 1..=60 * seconds {
+                let before = wire.loses;
+                wire.came(&frame, u32::from(i % each == 0));
+                changes += u32::from(wire.loses != before);
+            }
+            (wire.loses, changes)
+        };
+        assert_eq!(said(60, 300), (false, 0));
+        // One a second, as measured at 2560 x 1440.
+        assert_eq!(said(60, 59), (true, 1));
+        assert_eq!(said(60, 120), (true, 0));
+        // The cable is put right.
+        assert_eq!(said(60, u32::MAX), (false, 1));
     }
 
     #[test]
@@ -2086,11 +2742,18 @@ mod tests {
         };
         let (yes, no) = ((true, false), (false, true));
         assert!(layer.displaySyncEnabled());
-        assert_eq!(synced(FrameGenMode::Direct, true), yes);
-        assert_eq!(synced(FrameGenMode::Direct, false), no);
-        assert_eq!(synced(FrameGenMode::Smooth, false), yes);
-        assert_eq!(synced(FrameGenMode::Direct, false), no);
-        assert_eq!(synced(FrameGenMode::Direct, true), yes);
+        for (mode, sync, want) in [
+            (FrameGenMode::Direct, ScreenSync::Hidup, yes),
+            (FrameGenMode::Direct, ScreenSync::Mati, no),
+            (FrameGenMode::Smooth, ScreenSync::Mati, yes),
+            // Auto goes without until images are seen torn.
+            (FrameGenMode::Direct, ScreenSync::Auto, no),
+            (FrameGenMode::Smooth, ScreenSync::Auto, yes),
+            (FrameGenMode::Direct, ScreenSync::Mati, no),
+            (FrameGenMode::Direct, ScreenSync::Hidup, yes),
+        ] {
+            assert_eq!(synced(mode, sync), want, "{mode:?}, {sync:?}");
+        }
     }
 
     #[test]
@@ -2369,6 +3032,54 @@ mod tests {
         ));
         assert!(matches!(engine.woken(way(0)), Next::Nothing));
         assert!(engine.redraw());
+    }
+
+    #[test]
+    fn while_the_test_picture_is_open_nothing_else_is_shown() {
+        let mut engine = Engine::new();
+        let size = (640, 360);
+        arrive(&mut engine, frame(START), showing(direct(), 16 * MS));
+        assert!(engine.test(Some(MotionSpeed::Pelan)).is_some());
+        assert!(engine.shown.is_none() && engine.newest.is_none());
+        assert!(
+            engine.test(Some(MotionSpeed::Cepat)).is_none(),
+            "only faster"
+        );
+        let mut before = 0;
+        for i in 0..60 {
+            let now = START + i * REFRESH;
+            assert!(!arrive(&mut engine, frame(now), showing(direct(), 16 * MS)));
+            let (setup, refresh) = engine.test_picture(now, way(1), size).unwrap();
+            assert_eq!((setup.hz, setup.speed), (120, MotionSpeed::Cepat));
+            assert_eq!(setup.strength, Strength::RINGAN, "also if it is off");
+            assert!(i == 0 || refresh == before + 1);
+            before = refresh;
+            assert!(engine.wants_refreshes(now + 1_000 * MS), "without frames");
+        }
+        // Without room for an image the lanes go on all the same.
+        let now = START + 60 * REFRESH;
+        assert!(engine.test_picture(now, way(3), size).is_none());
+        let next = engine.test_picture(now + REFRESH, way(1), size).unwrap();
+        assert_eq!(next.1, before + 2);
+        engine.settings.response = b30_core::settings::Response::Kuat;
+        let next = engine
+            .test_picture(now + 2 * REFRESH, way(1), size)
+            .unwrap();
+        assert_eq!(next.0.strength, Strength::KUAT);
+        // A hidden window shows nothing.
+        drop(engine.show(false));
+        assert!(
+            engine
+                .test_picture(now + 3 * REFRESH, way(1), size)
+                .is_none()
+        );
+        assert!(!engine.wants_refreshes(now + 3 * REFRESH));
+        drop(engine.show(true));
+        assert!(engine.test(None).is_some());
+        let now = now + 100 * REFRESH;
+        assert!(engine.test_picture(now, way(0), size).is_none());
+        assert!(arrive(&mut engine, frame(now), showing(direct(), 16 * MS)));
+        assert_eq!(arrival(engine.woken(way(0))), Some(now));
     }
 
     #[test]

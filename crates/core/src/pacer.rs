@@ -300,6 +300,14 @@ impl Schedule {
 const MEASURED: usize = 256;
 /// From fewer than this nothing is concluded.
 const ENOUGH: usize = 3;
+/// When all but `BUT` of so many images in a row need more than there is, everything is slower at the moment, as when the GPU
+/// goes to a lower clock for a second or two. The lead goes there at once, and back at once when all but `BUT` need no more
+/// than usual: in steps it would be there when it is over, and not back when it happens again.
+const IN_A_ROW: usize = 8;
+const BUT: usize = 2;
+/// What goes on for more images than this is how it is from now on. After as many it goes down at once as well, if they were
+/// ready so much earlier that it is worth a step.
+const MOMENT: usize = 90;
 /// Kept free on top, until [`AdaptiveLead::set_margin_ns`].
 const MARGIN_NS: i64 = 100_000;
 /// The lead changes in steps. Upwards at most one per `LEAD_SETTLE_NS`: images still come that were placed before
@@ -307,9 +315,13 @@ const MARGIN_NS: i64 = 100_000;
 const LEAD_UP_NS: i64 = 500_000;
 const LEAD_DOWN_NS: i64 = 250_000;
 const LEAD_SETTLE_NS: u64 = 25_000_000;
+/// Larger steps are so far apart that there are never two for one frame, down to 24 fps.
+const LARGE_SETTLE_NS: u64 = 50_000_000;
 const LEAD_DOWN_EVERY_NS: u64 = 250_000_000;
 /// Misses this close together have one cause, and count once.
 const SAME_CAUSE_NS: u64 = 100_000_000;
+/// Those since then may all belong to a slow moment that has just been found out.
+const SAME_MOMENT_NS: u64 = 500_000_000;
 /// After so long without a miss, what was added for misses goes down by a step.
 const CALM_NS: u64 = 1_000_000_000;
 
@@ -322,18 +334,69 @@ pub struct AdaptiveLead {
     lead_ns: i64,
     /// Added for misses.
     extra_ns: i64,
-    /// Between two refreshes, and the most the lead is in either direction.
+    /// Between two refreshes, and the most the lead is.
     slot_ns: i64,
+    /// How many refreshes the plan has for processing. Of all but the last one the lead may take away what is not needed, and
+    /// of a single one as well: a frame then has part of the refresh before.
+    refreshes: i64,
     margin_ns: i64,
-    /// How long the latest images took, as a ring. Not less a slot, whose measured length changes all the time.
-    took: Vec<i64>,
-    next: usize,
-    /// When a miss last added to it.
+    /// How long the latest images took. Not less a slot, whose measured length changes all the time.
+    took: Latest,
+    /// The same for the images of a slow moment, the newest first, which say nothing about those after it. Empty if there is none.
+    slow: VecDeque<i64>,
+    /// A slow moment is over, and the lead is on its way back.
+    returns: bool,
+    /// When a miss last added to it, and what it was before the first of these that belong together.
     missed_ns: Option<u64>,
+    before_misses_ns: i64,
     raised_ns: Option<u64>,
     lowered_ns: u64,
     /// Since when there was no miss or change of `extra_ns`.
     calm_since_ns: Option<u64>,
+}
+
+/// The latest times of a kind, the newest first, and the same in order: that is asked for at every refresh, and to sort them anew
+/// each time took ten times as long as to keep them so.
+struct Latest {
+    times: VecDeque<i64>,
+    sorted: Vec<i64>,
+}
+
+impl Latest {
+    fn new() -> Self {
+        Self {
+            times: VecDeque::with_capacity(MEASURED),
+            sorted: Vec::with_capacity(MEASURED),
+        }
+    }
+
+    /// The oldest one goes if there are enough.
+    fn add(&mut self, ns: i64) {
+        if self.times.len() == MEASURED
+            && let Some(oldest) = self.times.pop_back()
+        {
+            self.sort_out(oldest);
+        }
+        self.times.push_front(ns);
+        let at = self.sorted.partition_point(|time| *time < ns);
+        self.sorted.insert(at, ns);
+    }
+
+    fn take_newest(&mut self) -> Option<i64> {
+        let newest = self.times.pop_front()?;
+        self.sort_out(newest);
+        Some(newest)
+    }
+
+    fn sort_out(&mut self, ns: i64) {
+        let at = self.sorted.partition_point(|time| *time < ns);
+        self.sorted.remove(at);
+    }
+
+    fn clear(&mut self) {
+        self.times.clear();
+        self.sorted.clear();
+    }
 }
 
 impl AdaptiveLead {
@@ -342,10 +405,13 @@ impl AdaptiveLead {
             lead_ns: 0,
             extra_ns: 0,
             slot_ns: slot_ns as i64,
+            refreshes: 1,
             margin_ns: MARGIN_NS,
-            took: Vec::with_capacity(MEASURED),
-            next: 0,
+            took: Latest::new(),
+            slow: VecDeque::with_capacity(MOMENT),
+            returns: false,
             missed_ns: None,
+            before_misses_ns: 0,
             raised_ns: None,
             lowered_ns: 0,
             calm_since_ns: None,
@@ -355,8 +421,18 @@ impl AdaptiveLead {
     /// Follows a display that changed its refresh rate.
     pub fn set_slot_ns(&mut self, slot_ns: u64) {
         self.slot_ns = slot_ns as i64;
-        self.lead_ns = self.lead_ns.clamp(-self.slot_ns, self.slot_ns);
+        self.lead_ns = self.within(self.lead_ns);
         self.extra_ns = self.extra_ns.min(self.slot_ns);
+    }
+
+    /// The plan has this many refreshes for processing.
+    pub fn set_room(&mut self, refreshes: u32) {
+        self.refreshes = refreshes.into();
+        self.lead_ns = self.within(self.lead_ns);
+    }
+
+    fn within(&self, lead_ns: i64) -> i64 {
+        lead_ns.clamp(-self.slot_ns * (self.refreshes - 1).max(1), self.slot_ns)
     }
 
     /// Begins again for a display with another rate. The plan for that has other room for images, so how long they took so
@@ -377,44 +453,104 @@ impl AdaptiveLead {
     /// stays until they are known.
     pub fn forget(&mut self) {
         self.took.clear();
-        self.next = 0;
+        self.slow.clear();
+        self.returns = false;
         self.extra_ns = 0;
     }
 
     /// A generated image was finished this long after `Schedule::beat_ns` of its later frame, less the time that
     /// its slot is after the first one it could have. Not for images whose lateness says nothing about others.
     pub fn finished(&mut self, took_ns: i64) {
-        if self.took.len() < MEASURED {
-            self.took.push(took_ns);
+        if self.slow.is_empty() {
+            self.took.add(took_ns);
         } else {
-            self.took[self.next] = took_ns;
+            self.slow.push_front(took_ns);
         }
-        self.next = (self.next + 1) % MEASURED;
+        if self.slow.len() > MOMENT {
+            while let Some(took_ns) = self.slow.pop_back() {
+                self.took.add(took_ns);
+            }
+        }
     }
 
     fn needed_ns(&self) -> i64 {
-        if self.took.len() < ENOUGH {
+        let sorted = &self.took.sorted;
+        if sorted.len() < ENOUGH {
             return 0;
         }
-        let mut sorted = [0; MEASURED];
-        let sorted = &mut sorted[..self.took.len()];
-        sorted.copy_from_slice(&self.took);
         // A single one is an accident, however few there are.
         let at = ((sorted.len() * 95).div_ceil(100) - 1).min(sorted.len() - 2);
-        *sorted.select_nth_unstable(at).1 - self.slot_ns + self.margin_ns
+        sorted[at] - self.slot_ns + self.margin_ns
+    }
+
+    /// The least and the most that all but `BUT` of the last images in a row needed.
+    fn lately_ns(&self) -> Option<(i64, i64)> {
+        let images = if self.slow.is_empty() {
+            &self.took.times
+        } else {
+            &self.slow
+        };
+        let mut last = [0; IN_A_ROW];
+        if images.len() < IN_A_ROW {
+            return None;
+        }
+        last.iter_mut().zip(images).for_each(|(l, t)| *l = *t);
+        last.sort_unstable();
+        let needed = |took: i64| took - self.slot_ns + self.margin_ns;
+        Some((needed(last[BUT]), needed(last[IN_A_ROW - 1 - BUT])))
+    }
+
+    /// What the lead should be, and the most it may change for that at a time.
+    fn wanted_ns(&mut self) -> (i64, i64) {
+        let usual = self.within(self.needed_ns() + self.extra_ns);
+        // Then no frame moves by more than a refresh.
+        let at_once = self.slot_ns * 3 / 4;
+        let Some((least, most)) = self.lately_ns() else {
+            return (usual, 0);
+        };
+        let (least, most) = (self.within(least), self.within(most));
+        if !self.slow.is_empty() && most <= usual + LEAD_UP_NS {
+            // The images from now on are none of it, however long the way back takes.
+            self.slow.clear();
+            self.returns = true;
+            return (usual, at_once);
+        }
+        self.returns &= self.lead_ns > usual + LEAD_DOWN_NS;
+        if self.slow.is_empty() {
+            if least <= self.lead_ns + LEAD_UP_NS {
+                if self.returns {
+                    return (usual, at_once);
+                }
+                // With a single refresh there is less to win than what the step costs.
+                let is_early = self.refreshes > 1 && usual < self.lead_ns - self.slot_ns / 2;
+                let is_sure = is_early && self.took.times.len() >= MOMENT;
+                return (usual, if is_sure { at_once } else { 0 });
+            }
+            let row = std::iter::from_fn(|| self.took.take_newest());
+            self.slow.extend(row.take(IN_A_ROW));
+        }
+        (most.max(self.lead_ns), at_once)
     }
 
     /// Call on every refresh, after `Pacer::take`.
     pub fn on_refresh<T>(&mut self, pacer: &mut Pacer<T>, now_ns: u64) {
         let missed = std::mem::take(&mut pacer.lead_misses) > 0;
+        let settle_ns = if self.slow.is_empty() {
+            LEAD_SETTLE_NS
+        } else {
+            LARGE_SETTLE_NS
+        };
         let may_raise = self
             .raised_ns
-            .is_none_or(|raised| now_ns.saturating_sub(raised) >= LEAD_SETTLE_NS);
+            .is_none_or(|raised| now_ns.saturating_sub(raised) >= settle_ns);
         let calm_since = *self.calm_since_ns.get_or_insert(now_ns);
-        if missed {
+        if missed && self.slow.is_empty() && !self.returns {
             self.calm_since_ns = Some(now_ns);
-            let same_cause = |missed| now_ns.saturating_sub(missed) < SAME_CAUSE_NS;
-            if !self.missed_ns.is_some_and(same_cause) {
+            let since = self.missed_ns.map(|missed| now_ns.saturating_sub(missed));
+            if since.is_none_or(|since| since >= SAME_MOMENT_NS) {
+                self.before_misses_ns = self.extra_ns;
+            }
+            if since.is_none_or(|since| since >= SAME_CAUSE_NS) {
                 self.missed_ns = Some(now_ns);
                 self.extra_ns = (self.extra_ns + LEAD_UP_NS).min(self.slot_ns);
             }
@@ -426,13 +562,22 @@ impl AdaptiveLead {
         if !may_raise && !may_lower {
             return;
         }
-        let wanted = (self.needed_ns() + self.extra_ns).clamp(-self.slot_ns, self.slot_ns);
+        let was_usual = self.slow.is_empty();
+        let (wanted, at_once) = self.wanted_ns();
+        let has_missed = |missed| now_ns.saturating_sub(missed) < SAME_MOMENT_NS;
+        if was_usual && !self.slow.is_empty() && self.missed_ns.is_some_and(has_missed) {
+            self.extra_ns = self.before_misses_ns.min(self.extra_ns);
+        }
         let step = LEAD_DOWN_NS.min(self.slot_ns - self.lead_ns).max(1);
         if wanted >= self.lead_ns + step && may_raise {
-            self.lead_ns = wanted.min(self.lead_ns + LEAD_UP_NS);
+            self.lead_ns = wanted.min(self.lead_ns + at_once.max(LEAD_UP_NS));
             self.raised_ns = Some(now_ns);
         } else if wanted <= self.lead_ns - LEAD_DOWN_NS && may_lower {
-            self.lead_ns -= LEAD_DOWN_NS;
+            self.lead_ns = if at_once > 0 {
+                wanted.max(self.lead_ns - at_once)
+            } else {
+                self.lead_ns - LEAD_DOWN_NS
+            };
             self.lowered_ns = now_ns;
         }
     }
@@ -462,18 +607,22 @@ struct Image<T> {
     slot: u64,
     /// The first slot it may take if there is nothing else to show.
     from: u64,
+    /// The last one it may take, for a generated image.
+    until: u64,
     real: bool,
 }
 
 /// The images waiting for their slots, in the order they are shown.
 ///
-/// Real frames that come late are still shown, one per refresh; generated ones are dropped.
+/// Real frames that come late are still shown, one per refresh; generated ones only as long as nothing else belongs there.
 pub struct Pacer<T> {
     queue: VecDeque<Image<T>>,
     /// Slot of the newest image accepted.
     newest: Option<u64>,
     /// The latest slot handed out.
     taken: Option<u64>,
+    /// The slot that the latest image was for.
+    shown: Option<u64>,
     crowded: u32,
     missed: u64,
     /// Misses that `AdaptiveLead` has not seen yet.
@@ -492,6 +641,7 @@ impl<T> Pacer<T> {
             queue: VecDeque::with_capacity(CAPACITY),
             newest: None,
             taken: None,
+            shown: None,
             crowded: 0,
             missed: 0,
             lead_misses: 0,
@@ -533,6 +683,7 @@ impl<T> Pacer<T> {
             image,
             slot,
             from: from.min(slot),
+            until: slot,
             real,
         });
         // The next refresh is the first that could show the image.
@@ -557,15 +708,18 @@ impl<T> Pacer<T> {
     }
 
     /// Puts a generated image in its place among those that are waiting, whatever was queued before it. So real
-    /// frames need not wait for the images that lead up to them. Its slot must be after the real frame before it.
+    /// frames need not wait for the images that lead up to them. Its slot must be after the real frame before it, and it may
+    /// be shown up to slot `until`, before the one of the next image. If it comes too late for its own slot, which counts as
+    /// with `push`, it still is what belongs there, and nearer to it than a repeat of the frame before.
     ///
-    /// Returns it if it will not be shown: it came too late, which counts as with `push`, or there is something in
-    /// its slot.
-    pub fn insert(&mut self, image: T, slot: Slot) -> Result<(), T> {
+    /// Returns it if it will not be shown: it came too late for that as well, or there is something in its slot.
+    pub fn insert(&mut self, image: T, slot: Slot, until: u64) -> Result<(), T> {
         let number = slot.number;
-        if self.taken.is_some_and(|taken| number <= taken) {
+        if let Some(taken) = self.taken.filter(|&taken| number <= taken) {
             self.miss(slot);
-            return Err(image);
+            if until <= taken || self.shown.is_some_and(|shown| number <= shown) {
+                return Err(image);
+            }
         }
         let mut at = self.queue.partition_point(|i| i.slot < number);
         if self.queue.get(at).is_some_and(|i| i.slot == number) {
@@ -582,6 +736,7 @@ impl<T> Pacer<T> {
             image,
             slot: number,
             from: number,
+            until,
             real: false,
         };
         self.queue.insert(at, image);
@@ -602,8 +757,8 @@ impl<T> Pacer<T> {
         } else {
             real.next()
         };
-        // Without a real frame only the generated image of this very slot is left to show.
-        let chosen = chosen.or_else(|| (0..due).rfind(|&i| self.queue[i].slot == slot));
+        // Without a real frame only a generated image whose time is not over is left to show.
+        let chosen = chosen.or_else(|| (0..due).rfind(|&i| self.queue[i].until >= slot));
         // Nothing for this refresh, but the next real frame is near enough.
         let early = || due == 0 && self.queue.front().is_some_and(|i| i.from <= slot);
         let chosen = chosen.or_else(|| early().then_some(0));
@@ -615,8 +770,9 @@ impl<T> Pacer<T> {
         };
         for i in 0..dropped {
             let image = self.queue.pop_front();
-            if chosen == Some(i) {
-                shown = image.map_or(Take::Repeat, |i| Take::New(i.image));
+            if let Some(image) = image.filter(|_| chosen == Some(i)) {
+                self.shown = Some(image.slot);
+                shown = Take::New(image.image);
             }
         }
         let mut waiting = self.queue.iter().take_while(|i| i.slot <= slot);
@@ -630,9 +786,9 @@ impl<T> Pacer<T> {
     pub fn resync(&mut self) {
         let newest = self.queue.iter().rposition(|i| i.real);
         let kept = newest.and_then(|i| self.queue.remove(i));
-        let taken = self.taken;
+        let (taken, shown) = (self.taken, self.shown);
         self.reset();
-        self.taken = taken;
+        (self.taken, self.shown) = (taken, shown);
         if let Some(kept) = kept {
             self.newest = Some(kept.slot);
             self.queue.push_back(kept);
@@ -642,13 +798,12 @@ impl<T> Pacer<T> {
     /// Drops everything. Needed before slots of another clock are used.
     pub fn reset(&mut self) {
         self.queue.clear();
-        self.newest = None;
-        self.taken = None;
+        (self.newest, self.taken, self.shown) = (None, None, None);
         self.crowded = 0;
         self.lead_misses = 0;
     }
 
-    /// Images pushed after their slot was over, in total. Neither images dropped on purpose count, nor those
+    /// Images that came after their slot was over, in total. Neither images dropped on purpose count, nor those
     /// that were in time while the display skipped the refresh; `VblankClock::slot` jumps over such refreshes.
     pub fn missed(&self) -> u64 {
         self.missed
@@ -660,5 +815,31 @@ impl<T> Pacer<T> {
 
     pub fn is_empty(&self) -> bool {
         self.queue.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_that_come_and_go_stay_in_order() {
+        let mut latest = Latest::new();
+        let room = latest.sorted.capacity();
+        for i in 0..3_000_i64 {
+            // Few enough different ones that many are there twice.
+            latest.add(i * 7_919 % 97);
+            if i % 400 > 380 {
+                let newest = latest.times.front().copied();
+                assert_eq!(latest.take_newest(), newest);
+            }
+            let mut anew: Vec<_> = latest.times.iter().copied().collect();
+            anew.sort_unstable();
+            assert_eq!(latest.sorted, anew, "{i}");
+        }
+        assert_eq!(latest.times.len(), MEASURED);
+        assert_eq!(latest.sorted.capacity(), room, "nothing is allocated");
+        latest.clear();
+        assert_eq!((latest.take_newest(), latest.sorted.len()), (None, 0));
     }
 }

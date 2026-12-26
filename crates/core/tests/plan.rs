@@ -209,7 +209,7 @@ fn unknown_keeps_current_plan() {
     }
 }
 
-/// A menu, or a game that runs unevenly: nothing is generated, so there is nothing to wait for. In one long session that was
+/// A menu, or a game that runs unevenly: nothing is generated, so there is nothing to wait for. In one evening of play that was
 /// 127 of 690 seconds, with 87 ms of delay instead of 24.
 #[test]
 fn a_rate_that_stays_unknown_ends_the_plan() {
@@ -517,7 +517,7 @@ fn an_engine_that_is_in_time_gets_no_spare_refreshes() {
     }
 }
 
-/// In real play the guard asked Apple's engine for images at a third and two thirds after every late frame, and a pair
+/// While someone played the guard asked Apple's engine for images at a third and two thirds after every late frame, and a pair
 /// has time for only one.
 #[test]
 fn an_engine_for_the_middle_is_asked_for_nothing_else() {

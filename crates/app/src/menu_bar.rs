@@ -3,6 +3,7 @@
 use std::rc::Rc;
 
 use b30_core::settings::{FrameGenMode, OutputFps, Preset, Settings, Signal, Upscale};
+use b30_core::source_state::SourceState;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, sel};
@@ -10,10 +11,13 @@ use objc2_app_kit::*;
 use objc2_foundation::NSString;
 
 use crate::controls::Handler;
-use crate::rows::{PRESETS, preset_delay, preset_text};
+use crate::rows::{preset_advice, preset_promise, preset_text};
 use crate::settings_panel::Shared;
 use crate::store::Model;
 use crate::text::{self, Facts};
+
+/// The icon of the app in one colour, frames with the last one whole, as macOS has it for a menu bar.
+const SYMBOL: &str = "play.rectangle.on.rectangle.fill";
 
 /// What the menu asks the window for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,6 +25,10 @@ pub enum Wish {
     Open,
     Fullscreen,
     HideControls,
+    /// Opens the test picture, or leaves it.
+    MotionTest,
+    /// The picture as the card sends it beside what is made of it, or the whole again.
+    Compare,
     Settings,
     Quit,
 }
@@ -55,7 +63,7 @@ impl MenuBar {
         if let Some(button) = item.button(mtm) {
             let name = NSString::from_str("Bye30FPS");
             let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-                &NSString::from_str("gamecontroller.fill"),
+                &NSString::from_str(SYMBOL),
                 Some(&name),
             );
             button.setImage(image.as_deref());
@@ -118,20 +126,38 @@ fn fill<W: Fn(Wish) + 'static>(menu: &NSMenu, model: &Rc<Model>, facts: &Facts, 
         Box::new(move || wish(what))
     };
 
+    // First, as they are what most people want.
+    header("Preset");
+    for (i, preset) in Preset::ALL.iter().enumerate() {
+        let on = settings.preset() == Some(*preset);
+        let choose = |s: &mut Settings, i: usize| s.apply_preset(Preset::ALL[i]);
+        let item = add(preset_text(*preset).title, on, change(choose, i));
+        // Chosen, and changed since.
+        if !on && settings.chosen_preset() == *preset {
+            item.setState(NSControlStateValueMixed);
+        }
+        let promise = NSString::from_str(&preset_promise(*preset, &settings, facts));
+        let badge = NSMenuItemBadge::initWithString(NSMenuItemBadge::alloc(), &promise);
+        item.setBadge(Some(&badge));
+        let advice = preset_advice(*preset, &settings, facts);
+        item.setToolTip(Some(&NSString::from_str(&advice)));
+        explain(&item, on, text::smooth_idle(&settings, facts));
+    }
     header("Frame Gen");
     for (i, title) in ["Direct", "Smooth"].iter().enumerate() {
         let on = FrameGenMode::ALL[i] == settings.mode;
         let item = add(title, on, change(|s, i| s.mode = FrameGenMode::ALL[i], i));
         explain(&item, on, text::smooth_idle(&settings, facts));
     }
-    header("Output");
-    for (i, title) in ["60 fps", "120 fps"].iter().enumerate() {
-        let on = OutputFps::ALL[i] == settings.output;
-        let item = add(title, on, change(|s, i| s.output = OutputFps::ALL[i], i));
-        item.setEnabled(i == 0 || facts.display_hz >= 120);
-        explain(&item, on, text::output_idle(&settings, facts));
+    if text::output_counts(&settings, facts) {
+        header("Output");
+        for (i, title) in ["60 fps", "120 fps"].iter().enumerate() {
+            let on = OutputFps::ALL[i] == settings.output;
+            let item = add(title, on, change(|s, i| s.output = OutputFps::ALL[i], i));
+            explain(&item, on, text::output_idle(&settings, facts));
+        }
     }
-    header("Upscale");
+    header("AI Upscale");
     for (i, title) in text::UPSCALE.iter().enumerate() {
         let choice = Upscale::ALL[i];
         let on = choice == settings.upscale;
@@ -146,23 +172,6 @@ fn fill<W: Fn(Wish) + 'static>(menu: &NSMenu, model: &Rc<Model>, facts: &Facts, 
         let title = text::signal_title(*signal, &settings, facts);
         let item = add(&title, on, change(choose, i));
         explain(&item, on, text::signal_idle(&settings, facts));
-    }
-    for (group, lines) in PRESETS {
-        header(&format!("Preset {}", group.to_lowercase()));
-        for preset in lines.iter().flatten() {
-            let text = preset_text(*preset);
-            let on = settings.preset() == Some(*preset);
-            let item = add(
-                text.title,
-                on,
-                change(|s, i| s.apply_preset(Preset::ALL[i]), *preset as usize),
-            );
-            let delay = NSString::from_str(&preset_delay(*preset, &settings, facts));
-            let badge = NSMenuItemBadge::initWithString(NSMenuItemBadge::alloc(), &delay);
-            item.setBadge(Some(&badge));
-            item.setToolTip(Some(&NSString::from_str(text.advice)));
-            explain(&item, on, text::smooth_idle(&settings, facts));
-        }
     }
     header("Sumber");
     let [input, ..] = text::status_line(facts);
@@ -184,7 +193,29 @@ fn fill<W: Fn(Wish) + 'static>(menu: &NSMenu, model: &Rc<Model>, facts: &Facts, 
         facts.hidden,
         wishes(Wish::HideControls),
     );
+    let test = add(
+        "Tes Gerak",
+        facts.testing.is_some(),
+        wishes(Wish::MotionTest),
+    );
+    test.setToolTip(Some(&NSString::from_str(&text::test_hint(facts))));
+    let compare = add("Bandingkan", facts.comparing, wishes(Wish::Compare));
+    compare.setToolTip(Some(&NSString::from_str(text::COMPARING)));
+    compare.setEnabled(facts.comparing || facts.status.state == SourceState::Live);
     add("Setelan\u{2026}", false, wishes(Wish::Settings));
     line();
     add("Keluar dari Bye30FPS", false, wishes(Wish::Quit));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Without it there would be nothing to click on.
+    #[test]
+    fn macos_has_the_symbol_in_the_menu_bar() {
+        let name = NSString::from_str(SYMBOL);
+        let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(&name, None);
+        assert!(image.is_some_and(|image| image.isTemplate()));
+    }
 }

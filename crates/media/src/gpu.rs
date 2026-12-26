@@ -30,8 +30,8 @@ const SHADERS: &[(&str, &str)] = &[
     ("applegen.metal", include_str!("../shaders/applegen.metal")),
     ("hybrid.metal", include_str!("../shaders/hybrid.metal")),
     ("detail.metal", include_str!("../shaders/detail.metal")),
+    ("glow.metal", include_str!("../shaders/glow.metal")),
     ("present.metal", include_str!("../shaders/present.metal")),
-    ("enhance.metal", include_str!("../shaders/enhance.metal")),
 ];
 
 /// Emptying the texture cache this often lets go of surfaces that no frame uses any more.

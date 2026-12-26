@@ -1,19 +1,26 @@
 //! Bye30FPS: shows a console through a capture card with as little delay as possible.
 
+mod bar;
 mod controls;
+#[cfg(feature = "measure")]
+mod draw;
 mod feed;
+mod figures;
 #[cfg(feature = "measure")]
 mod footprint;
 mod fullscreen;
-mod glass_bar;
+mod light;
 mod load;
+mod look;
 mod menu_bar;
+mod notes;
 mod only_one;
 mod presence;
 mod prompt;
 #[cfg(feature = "measure")]
 mod record;
 mod rows;
+mod scene;
 mod screen;
 mod settings_panel;
 mod statistics;
@@ -29,7 +36,7 @@ use std::rc::Rc;
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
-use b30_core::settings::{ContentOverride, FrameGenMode, OutputFps, Settings};
+use b30_core::settings::{ContentOverride, FrameGenMode, OutputFps, ScreenSync, Settings};
 use b30_media::{Gpu, MediaError, Pipeline, guard};
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
@@ -52,7 +59,7 @@ For developers:
   --demo 30|40|60    show a synthetic game at this rate instead of a capture card
   --mode direct|smooth
   --output 60|120
-  --sync on|off      start with these instead of the saved settings, and save nothing
+  --sync auto|on|off start with these instead of the saved settings, and save nothing
   --sound 0..100     with --demo: play a quiet click every second at this volume, and save nothing
   --fullscreen       start in fullscreen
   --seconds N        print statistics and load every second and quit after N";
@@ -65,7 +72,7 @@ struct Options {
     demo: Option<u32>,
     mode: Option<FrameGenMode>,
     output: Option<OutputFps>,
-    sync: Option<bool>,
+    sync: Option<ScreenSync>,
     sound: Option<u8>,
     fullscreen: bool,
     seconds: Option<u32>,
@@ -75,9 +82,9 @@ struct Options {
     /// With `seconds`: write what was shown when, and some generated images, to this folder.
     #[cfg(feature = "measure")]
     record: Option<std::path::PathBuf>,
-    /// With `seconds`: write some frames of the game to this folder now and then, see `record::sample`.
+    /// Draw the controls into pictures in this folder and quit, see `draw::draw`.
     #[cfg(feature = "measure")]
-    sample: Option<std::path::PathBuf>,
+    draw: Option<std::path::PathBuf>,
     /// With `seconds`: do this after so many of them, see `act::act`.
     #[cfg(feature = "measure")]
     acts: Vec<(u32, String)>,
@@ -103,9 +110,10 @@ impl Options {
                     _ => return Err("the output is 60 or 120".to_owned()),
                 },
                 "--sync" => match args.next().as_deref() {
-                    Some("on") => options.sync = Some(true),
-                    Some("off") => options.sync = Some(false),
-                    _ => return Err("sync is on or off".to_owned()),
+                    Some("auto") => options.sync = Some(ScreenSync::Auto),
+                    Some("on") => options.sync = Some(ScreenSync::Hidup),
+                    Some("off") => options.sync = Some(ScreenSync::Mati),
+                    _ => return Err("sync is auto, on or off".to_owned()),
                 },
                 #[cfg(feature = "measure")]
                 "--hold" => match number()? {
@@ -113,14 +121,14 @@ impl Options {
                     _ => return Err("--hold takes 1 to 6000 microseconds".to_owned()),
                 },
                 #[cfg(feature = "measure")]
+                "--draw" => {
+                    let folder = args.next().ok_or("--draw needs a folder")?;
+                    options.draw = Some(folder.into());
+                }
+                #[cfg(feature = "measure")]
                 "--record" => {
                     let folder = args.next().ok_or("--record needs a folder")?;
                     options.record = Some(folder.into());
-                }
-                #[cfg(feature = "measure")]
-                "--sample" => {
-                    let folder = args.next().ok_or("--sample needs a folder")?;
-                    options.sample = Some(folder.into());
                 }
                 #[cfg(feature = "measure")]
                 "--act" => {
@@ -150,6 +158,11 @@ impl Options {
             return Err("--record needs --seconds".to_owned());
         }
         Ok(options)
+    }
+
+    /// Whether there are none.
+    fn is_plain(&self) -> bool {
+        *self == Options::default()
     }
 
     /// What to start with, and whether changes to it are to be remembered.
@@ -188,6 +201,19 @@ fn main() -> ExitCode {
     let Some(mtm) = MainThreadMarker::new() else {
         return ExitCode::FAILURE;
     };
+    #[cfg(feature = "measure")]
+    if let Some(folder) = &options.draw {
+        // Nothing of it is to be seen, not even in the Dock.
+        NSApplication::sharedApplication(mtm)
+            .setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+        return match draw::draw(mtm, folder, &Store::new().settings()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                _ = writeln!(std::io::stderr(), "{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     // Before anything is opened. Copies that measure run beside it, and are not found by others.
     let mut lock = None;
     if options.seconds.is_none() {
@@ -241,6 +267,7 @@ define_class!(
             guard(|| {
                 if let Some(viewer) = self.ivars().viewer.get() {
                     viewer.follow_screen();
+                    viewer.follow_light();
                 }
             });
         }
@@ -270,6 +297,15 @@ define_class!(
         #[unsafe(method(openAgain:))]
         fn open_again(&self, _: &NSNotification) {
             self.open();
+        }
+
+        #[unsafe(method(openAbout:))]
+        fn open_about(&self, _: &NSObject) {
+            guard(|| {
+                if let Some(viewer) = self.ivars().viewer.get() {
+                    viewer.open_about();
+                }
+            });
         }
 
         #[unsafe(method(openSettings:))]
@@ -314,9 +350,10 @@ impl AppDelegate {
             pipeline.hold_until(Duration::from_micros(us.into()));
         }
         let (mut settings, remember) = app.options.settings(app.store.settings());
-        // Copies that measure have nobody to tell.
-        let tells = remember && app.options.seconds.is_none();
-        let news = app.store.lift_veil(&mut settings, tells);
+        // Only as the user starts it.
+        let is_plain = app.options.is_plain();
+        let news = is_plain.then(|| app.store.lift_veil(&mut settings));
+        let old_sliders = is_plain.then(|| app.store.old_sliders());
         let model = Model::new(settings, remember.then(|| app.store.clone()));
         let demo = DemoOptions {
             fps: app.options.demo,
@@ -327,7 +364,7 @@ impl AppDelegate {
         let viewer = app
             .viewer
             .get_or_init(|| Viewer::new(mtm, layer, pipeline, model, store, demo));
-        viewer.has_news(news);
+        viewer.has_news(news.flatten(), old_sliders.flatten());
         viewer.open();
         if app.options.seconds.is_none() {
             let center = NSDistributedNotificationCenter::defaultCenter();
@@ -346,16 +383,12 @@ impl AppDelegate {
                 {
                     let (viewer, folder) = (viewer.clone(), app.options.record.clone());
                     let acts = app.options.acts.clone();
-                    let (sample, sampled) = (app.options.sample.clone(), Cell::new(0));
                     let tick = move |passed| {
                         for (_, what) in acts.iter().filter(|(at, _)| *at == passed) {
                             window::act::act(&viewer, what);
                         }
                         if let Some(folder) = &folder {
                             record::tick(viewer.pipeline(), folder, passed, seconds);
-                        }
-                        if let Some(folder) = &sample {
-                            record::sample(viewer.pipeline(), folder, passed, &sampled);
                         }
                     };
                     tick(0);
@@ -425,6 +458,8 @@ fn print_stats(viewer: Rc<Viewer>, gpu: Gpu, seconds: u32, each: impl Fn(u32) + 
     let told = RefCell::new(Vec::new());
     #[cfg(feature = "measure")]
     let looked_at = Cell::new(0);
+    #[cfg(feature = "measure")]
+    let threads = RefCell::new(b30_media::Threads::default());
     let tick = RcBlock::new(move |_: NonNull<NSTimer>| {
         guard(|| {
             passed.set(passed.get() + 1);
@@ -461,6 +496,7 @@ fn print_stats(viewer: Rc<Viewer>, gpu: Gpu, seconds: u32, each: impl Fn(u32) + 
                 _ = writeln!(std::io::stdout(), "    main {main_ms:.1} ms, ui {ui}");
                 let (shares, held) = (footprint::Shares::now(), viewer.pipeline().held());
                 _ = writeln!(std::io::stdout(), "    {shares}\n    {held:?}");
+                _ = writeln!(std::io::stdout(), "    {}", threads.borrow_mut().look());
                 // Also when it jumps, to see what came or went.
                 let memory = load::memory();
                 if passed.get() % 10 == 1 || memory.abs_diff(looked_at.get()) > 8 << 20 {
@@ -505,6 +541,8 @@ fn menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
         menu
     };
     let app = submenu("Bye30FPS");
+    item(&app, "Tentang Bye30FPS", sel!(openAbout:), "");
+    app.addItem(&NSMenuItem::separatorItem(mtm));
     item(&app, "Sembunyikan Bye30FPS", sel!(hide:), "h");
     item(&app, "Setelan\u{2026}", sel!(openSettings:), ",");
     app.addItem(&NSMenuItem::separatorItem(mtm));
@@ -534,7 +572,7 @@ mod tests {
             demo: Some(40),
             mode: Some(FrameGenMode::Smooth),
             output: Some(OutputFps::F60),
-            sync: Some(false),
+            sync: Some(ScreenSync::Mati),
             sound: Some(0),
             fullscreen: true,
             seconds: Some(5),
@@ -544,6 +582,8 @@ mod tests {
             record: Some("a b".into()),
             #[cfg(feature = "measure")]
             acts: vec![(3, "hide".to_owned())],
+            #[cfg(feature = "measure")]
+            draw: None,
         };
         let given =
             "--demo 40 --mode smooth --output 60 --sync off --sound 0 --fullscreen --seconds 5";
@@ -573,6 +613,14 @@ mod tests {
     }
 
     #[test]
+    fn a_run_with_options_is_not_the_start_of_a_new_version() {
+        assert!(Options::default().is_plain());
+        for given in ["--fullscreen", "--demo 60", "--mode smooth", "--seconds 5"] {
+            assert!(!parse(given).unwrap().is_plain(), "{given}");
+        }
+    }
+
+    #[test]
     fn settings_from_options_are_not_remembered() {
         let saved = Settings {
             sharpness: 40,
@@ -587,7 +635,10 @@ mod tests {
         };
         assert_eq!(direct, (want, false));
         let unsynced = parse("--sync off").unwrap().settings(saved.clone());
-        assert_eq!((unsynced.0.screen_sync, unsynced.1), (false, false));
+        assert_eq!(
+            (unsynced.0.screen_sync, unsynced.1),
+            (ScreenSync::Mati, false)
+        );
         let sound = parse("--demo 30 --sound 3")
             .unwrap()
             .settings(saved.clone());

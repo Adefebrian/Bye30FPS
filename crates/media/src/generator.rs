@@ -1,6 +1,7 @@
 //! Makes the images between real frames, on a thread of its own: finding motion blocks. What it does and when is
 //! decided by [`Generation`], which knows neither the GPU nor real time, so tests can run it.
 
+use objc2::rc::autoreleasepool;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -14,7 +15,8 @@ use b30_core::settings::{HudProtection, MotionQuality, Settings};
 use crate::capture::now_ns;
 use crate::display::raise_priority;
 use crate::governor::{self, Backoff, Gate, Governor, Judgement};
-use crate::pipeline::Shared;
+use crate::pipeline::enlarge::Large;
+use crate::pipeline::{Both, Shared};
 use crate::{Frame, FrameGen, FrameGenEngine, FrameGenParams, Gpu, MediaError, Pair, guard};
 
 /// Without work for this long the generator goes, with its sessions and textures.
@@ -46,6 +48,8 @@ pub(crate) struct Spec {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Planned {
     pub(crate) slot: Slot,
+    /// The last refresh before the next image, which one that is late can still have. [`Job::add`] looks after it.
+    pub(crate) until: u64,
     pub(crate) phase: f32,
     /// How much more time it has than an image for the first slot there is.
     pub(crate) spare_ns: u64,
@@ -69,6 +73,8 @@ pub(crate) struct Job {
     pub(crate) epoch: u64,
     pub(crate) a: Frame,
     pub(crate) b: Frame,
+    /// Both at the size of the window, if the images are to be as sharp as those. They may still be on their way.
+    pub(crate) large: Option<[Large; 2]>,
     /// Number of `a`. An image shows this moment plus its phase.
     pub(crate) moment: f64,
     /// When `b` was expected.
@@ -94,6 +100,7 @@ impl Job {
             epoch,
             a,
             b,
+            large: None,
             moment,
             last: 0,
             real: 0,
@@ -105,14 +112,29 @@ impl Job {
         }
     }
 
+    /// Adds the last image so far. It stays until the real frame, and the one before it until this one.
     pub(crate) fn add(&mut self, image: Planned) {
-        if let Some(free) = self.images.iter_mut().find(|i| i.is_none()) {
-            *free = Some(image);
+        let Some(at) = self.images.iter().position(Option::is_none) else {
+            return;
+        };
+        let before = |next: u64, image: &Planned| next.saturating_sub(1).max(image.slot.number());
+        if let Some(last) = self.images[..at].last_mut().and_then(Option::as_mut) {
+            last.until = before(image.slot.number(), last);
         }
+        self.images[at] = Some(Planned {
+            until: before(self.real, &image),
+            ..image
+        });
     }
 
     pub(crate) fn images(&self) -> impl Iterator<Item = Planned> {
         self.images.into_iter().flatten()
+    }
+
+    /// Of its images.
+    pub(crate) fn size(&self) -> (u32, u32) {
+        let large = self.large.as_ref().map(|[_, b]| b.size());
+        large.unwrap_or(self.b.size())
     }
 
     pub(crate) fn is_done(&self) -> bool {
@@ -206,8 +228,9 @@ impl From<&Job> for Making {
 /// The largest frames that Smooth generates images between, in pixels. Larger ones are shown as they are, without delay, and
 /// the app says so. With 0 that is all of them. This is the one place that decides.
 ///
-/// At 2560x1440 one image of Apple's engine takes 38 ms, longer than there is between two frames of a game at 30 fps, and
-/// about 1 GB of memory.
+/// Above 1080p Apple's engine gets copies of that size, because at 2560x1440 one image of it takes 38 ms, longer than there is
+/// between two frames of a game at 30 fps, and about 1 GB of memory. The detail comes from the real frames, see `hybrid.rs`.
+/// So a pair of 4K takes no longer than one of 1080p.
 pub const SMOOTH_PIXELS: u64 = 3840 * 2160;
 
 /// Whether Smooth generates images between frames of this size, if the largest have so many pixels.
@@ -215,8 +238,8 @@ pub const fn generates((w, h): (u32, u32), most_pixels: u64) -> bool {
     w as u64 * h as u64 <= most_pixels
 }
 
-/// What this engine can do in time with frames that it is used for: its p95 at 1080p, measured in December 2026. The lead
-/// makes up for a refresh more or less.
+/// What this engine can do in time with frames that it is used for: its p95 at 1080p, 1440p and 4K, measured in December 2026.
+/// The lead makes up for a refresh more or less.
 ///
 /// A pair has time for one image of Apple's, so there are never two, not even after a late frame. In the middle both frames
 /// are equally near. In 225 s of play 15 of 6467 of them were late, without a reserve and without the stutter guard.
@@ -326,7 +349,12 @@ impl Pace {
 
     /// When a pair that is begun at `now_ns` would have its first image.
     pub(crate) fn first_done(&self, now_ns: u64) -> u64 {
-        now_ns + self.finding.usual() + self.first.usual()
+        now_ns + self.finding.usual() + self.first_ns()
+    }
+
+    /// How long the first image of a pair takes from when its motion is known, and everything else that it needs.
+    pub(crate) fn first_ns(&self) -> u64 {
+        self.first.usual()
     }
 
     /// When the images of `job` will be finished if the next one is begun at `now_ns`.
@@ -542,7 +570,7 @@ impl Generation {
         }
         let prepare = self.has_to_prepare(now_ns);
         if let Some(mut job) = self.jobs.pop_front() {
-            let late = job.images().all(|image| image.slot.number() <= slot);
+            let late = job.images().all(|image| image.until <= slot);
             if prepare || late || job.hopeless {
                 return Task::Skip(job);
             }
@@ -671,10 +699,16 @@ impl Drop for Worker {
     }
 }
 
+/// A generator, and the size of the images that it makes now.
+struct Made {
+    generator: FrameGen,
+    size: (u32, u32),
+}
+
 fn run(gpu: &Gpu, shared: &Arc<Shared>) {
     let mut generator = None;
     while let Some(task) = wait_for_task(shared) {
-        if guard(|| carry_out(task, &mut generator, gpu, shared)).is_none() {
+        if guard(|| autoreleasepool(|_| carry_out(task, &mut generator, gpu, shared))).is_none() {
             shared.engine().generation_failed(now_ns());
         }
     }
@@ -695,7 +729,7 @@ fn wait_for_task(shared: &Shared) -> Option<Task> {
     }
 }
 
-fn carry_out(task: Task, generator: &mut Option<FrameGen>, gpu: &Gpu, shared: &Arc<Shared>) {
+fn carry_out(task: Task, generator: &mut Option<Made>, gpu: &Gpu, shared: &Arc<Shared>) {
     match task {
         Task::Prepare(spec) => {
             // First, because a Mac allows only so many motion sessions at a time.
@@ -706,11 +740,14 @@ fn carry_out(task: Task, generator: &mut Option<FrameGen>, gpu: &Gpu, shared: &A
             let made =
                 guard(|| FrameGen::with_engine(gpu, w, h, spec.quality, engine).ok()).flatten();
             let ready = made.is_some();
-            *generator = made;
+            *generator = made.map(|generator| Made {
+                generator,
+                size: spec.size,
+            });
             shared.engine().generation.prepared(spec, ready, now_ns());
         }
         Task::Load(frame) => {
-            if let Some(generator) = generator {
+            if let Some(Made { generator, .. }) = generator {
                 // It is there as soon as it says anything else, whatever it thinks of the same frame twice.
                 let pair = generator.begin_pair(&frame, &frame, &FrameGenParams::default());
                 let found = Judgement::of(&pair);
@@ -730,8 +767,16 @@ fn carry_out(task: Task, generator: &mut Option<FrameGen>, gpu: &Gpu, shared: &A
     }
 }
 
-fn generate(generator: &mut FrameGen, mut job: Job, params: &FrameGenParams, shared: &Arc<Shared>) {
-    let pair = generator.begin_pair(&job.a, &job.b, params);
+fn generate(made: &mut Made, mut job: Job, params: &FrameGenParams, shared: &Arc<Shared>) {
+    let Made { generator, size } = made;
+    if *size != job.size() {
+        if generator.enlarge_to(job.size()).is_err() {
+            shared.engine().generation.pair_failed(now_ns());
+            return;
+        }
+        *size = job.size();
+    }
+    let mut pair = generator.begin_pair(&job.a, &job.b, params);
     #[cfg(feature = "measure")]
     shared.keep.keep_real(&job.b);
     if !shared
@@ -739,6 +784,12 @@ fn generate(generator: &mut FrameGen, mut job: Job, params: &FrameGenParams, sha
         .judged(&job, &Judgement::of(&pair), now_ns())
     {
         return;
+    }
+    if job.large.is_some() {
+        match shared.wait_for_both(&job, *size) {
+            Some(frames) => pair.enlarge(frames),
+            None => return,
+        }
     }
     loop {
         // Not in the condition of the loop, where the lock would be held until the end of it.
@@ -779,6 +830,20 @@ fn generate(generator: &mut FrameGen, mut job: Job, params: &FrameGenParams, sha
 }
 
 impl Shared {
+    /// Until both frames of a pair are there at this size. `None` if its images would come too late then.
+    fn wait_for_both(&self, job: &Job, size: (u32, u32)) -> Option<[Frame; 2]> {
+        let found_ns = now_ns();
+        let mut engine = self.engine();
+        loop {
+            let now = now_ns();
+            engine = match engine.both(job, size, found_ns, now) {
+                Both::There(frames) => return Some(frames),
+                Both::Never => return None,
+                Both::Until(ns) => self.wait_for_work(engine, Some(ns.saturating_sub(now))),
+            };
+        }
+    }
+
     fn wait_until_drawn(&self) {
         let engine = self.engine();
         let drawing = |_: &mut _| self.drawing.load(Relaxed);
@@ -849,6 +914,7 @@ mod tests {
         let mut job = Job::new(0, frame(), frame(), 1.0);
         job.add(Planned {
             slot: slot.into(),
+            until: slot,
             phase: 0.5,
             spare_ns: 0,
             room: Room::default(),

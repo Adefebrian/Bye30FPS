@@ -457,25 +457,29 @@ fn colours_do_not_shift() {
 /// How much a still scene changes from frame to frame while the camera moves by one pixel of the target per frame.
 #[test]
 fn slow_pans_do_not_flicker() {
-    slow_pans(UpscaleEngine::Fast);
+    slow_pans(UpscaleEngine::Fast, &[QHD, FHD]);
 }
 
 #[test]
 #[ignore = "fails: the engine changes more than bilinear, see the report of this task"]
 fn slow_pans_do_not_flicker_through_neural() {
-    slow_pans(UpscaleEngine::Neural);
+    slow_pans(UpscaleEngine::Neural, &[QHD, FHD]);
 }
 
-fn slow_pans(engine: UpscaleEngine) {
+#[test]
+fn slow_pans_do_not_flicker_through_our_own_network() {
+    slow_pans(UpscaleEngine::Detail, &[FHD]);
+}
+
+fn slow_pans(engine: UpscaleEngine, sources: &[(u32, u32)]) {
     let gpu = Gpu::new().unwrap();
     let scene = SyntheticScene::pan(UHD.0, UHD.1, 1, (60.0, 0.0));
     const FRAMES: usize = 7;
-    let inputs: Vec<Vec<Frame>> = [QHD, FHD]
-        .map(|source| {
-            let at = |i: usize| case(&scene, 0.5 + i as f64 / 60.0, (source, UHD))[0].clone();
-            (0..FRAMES).map(at).collect()
-        })
-        .into();
+    let inputs = sources.iter().map(|source| {
+        let at = |i: usize| case(&scene, 0.5 + i as f64 / 60.0, (*source, UHD))[0].clone();
+        (0..FRAMES).map(at).collect()
+    });
+    let inputs: Vec<Vec<Frame>> = inputs.collect();
     let flicker = |frames: &[Frame]| {
         let pixels: Vec<Pixels> = frames.iter().map(Pixels::of).collect();
         let pairs = pixels
@@ -601,35 +605,43 @@ fn settled(gpu: &Gpu) -> f64 {
 
 #[test]
 fn all_memory_comes_back() {
-    let gpu = Gpu::new().unwrap();
-    let input = sky(QHD);
     for engine in engines() {
-        let make = || {
-            let started = Instant::now();
-            let mut upscaler = Upscaler::new(&gpu, engine, QHD, UHD).unwrap();
-            let start = ms(started.elapsed());
-            for _ in 0..3 {
-                upscaled(&mut upscaler, &input, 30);
-            }
-            (upscaler, start)
-        };
-        // The first one leaves behind what Metal and VideoToolbox keep for the life of the process.
-        let (first, start) = make();
-        drop(first);
-        println!("{engine:?}: the first one starts in {start:.0} ms");
-        let before = settled(&gpu);
-        let (one, start) = make();
-        let used = settled(&gpu) - before;
-        println!("{engine:?}: {used:.0} MB in use, starts in {start:.0} ms");
-        drop(one);
-        const ROUNDS: usize = 20;
-        for _ in 0..ROUNDS {
-            drop(make());
-        }
-        let left = settled(&gpu) - before;
-        println!("{engine:?}: {left:.1} MB left after {ROUNDS} more");
-        assert!(left < 20.0);
+        memory_comes_back(engine, QHD, 20);
     }
+}
+
+#[test]
+fn all_memory_of_our_own_network_comes_back() {
+    memory_comes_back(UpscaleEngine::Detail, FHD, 8);
+}
+
+fn memory_comes_back(engine: UpscaleEngine, source: (u32, u32), rounds: usize) {
+    let gpu = Gpu::new().unwrap();
+    let input = sky(source);
+    let make = || {
+        let started = Instant::now();
+        let mut upscaler = Upscaler::new(&gpu, engine, source, UHD).unwrap();
+        let start = ms(started.elapsed());
+        for _ in 0..3 {
+            upscaled(&mut upscaler, &input, 30);
+        }
+        (upscaler, start)
+    };
+    // The first one leaves behind what Metal, VideoToolbox and Core ML keep for the life of the process.
+    let (first, start) = make();
+    drop(first);
+    println!("{engine:?}: the first one starts in {start:.0} ms");
+    let before = settled(&gpu);
+    let (one, start) = make();
+    let used = settled(&gpu) - before;
+    println!("{engine:?}: {used:.0} MB in use, starts in {start:.0} ms");
+    drop(one);
+    for _ in 0..rounds {
+        drop(make());
+    }
+    let left = settled(&gpu) - before;
+    println!("{engine:?}: {left:.1} MB left after {rounds} more");
+    assert!(left < 20.0);
 }
 
 /// p50, p95 and the largest in milliseconds.

@@ -6,6 +6,9 @@ members = ["crates/*"]
 [profile.dev.package.b30-media]
 opt-level = 3
 
+[profile.dev.package.b30-core]
+opt-level = 3
+
 # Panics must unwind: they are caught where Objective-C calls us.
 [profile.release]
 lto = "fat"

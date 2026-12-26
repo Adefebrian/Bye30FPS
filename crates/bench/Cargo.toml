@@ -7,3 +7,15 @@ publish = false
 [dependencies]
 b30-core = { path = "../core" }
 b30-media = { path = "../media" }
+# One call that has no name in the other crates.
+objc2 = "0.6"
+# To make pictures in the kinds of memory that those of a card can be in.
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "std", "CFBase", "CFDictionary", "CFNumber", "CFString",
+] }
+objc2-core-video = { version = "0.3", default-features = false, features = [
+    "std", "objc2-io-surface", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVPixelBufferIOSurface", "CVReturn",
+] }
+objc2-io-surface = { version = "0.3", default-features = false, features = [
+    "std", "objc2-core-foundation", "IOSurfaceRef", "IOSurfaceTypes",
+] }

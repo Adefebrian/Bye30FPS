@@ -38,7 +38,7 @@ objc2-core-video = { version = "0.3", default-features = false, features = [
     "CVPixelBuffer", "CVPixelBufferIOSurface", "CVPixelBufferPool", "CVReturn",
 ] }
 objc2-foundation = { version = "0.3", default-features = false, features = [
-    "std", "block2", "NSArray", "NSDictionary", "NSError", "NSException", "NSNotification", "NSOperation", "NSRunLoop", "NSString", "NSValue",
+    "std", "block2", "NSArray", "NSBundle", "NSDictionary", "NSError", "NSException", "NSNotification", "NSOperation", "NSRunLoop", "NSString", "NSURL", "NSValue",
 ] }
 # Not named in the code: objc2-core-video needs the CoreFoundation half of this crate switched on.
 objc2-io-surface = { version = "0.3", default-features = false, features = [

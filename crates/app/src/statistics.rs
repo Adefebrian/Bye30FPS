@@ -3,11 +3,10 @@
 //! mouse goes through it.
 
 use std::cell::RefCell;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use b30_core::cadence::ContentRate;
 use b30_core::settings::Settings;
-use b30_media::{Totals, Trouble, guard};
+use b30_media::{Trouble, guard};
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::AnyObject;
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
@@ -16,12 +15,8 @@ use objc2_foundation::{NSAttributedString, NSDictionary, NSPoint, NSRect, NSSize
 
 use crate::controls::activate;
 use crate::load::{Mac, MacLoad};
-use crate::text::{Facts, delay_ms, display_limit, smooth_idle, upscale_note};
+use crate::text::{Facts, STILL, display_limit, smooth_idle, upscale_note};
 
-/// How often the numbers are new. The timer that asks for them comes twice in that time, and a little early or late.
-const EVERY: Duration = Duration::from_millis(900);
-/// Longer than that between two looks nobody looked.
-const PAUSE: Duration = Duration::from_secs(3);
 /// The card stalls while it sends less than this part of what its mode promises, for so many looks in a row, and until
 /// it sends more than the second one.
 const STALLS: (f32, f32) = (0.95, 0.98);
@@ -46,60 +41,27 @@ struct Lines {
 /// Makes the lines.
 #[derive(Debug, Default)]
 struct Reader {
-    /// What was shown until the last look, and when that was.
-    before: Option<(Totals, Instant)>,
+    /// Of when the figures were at the last look.
+    at: Option<Instant>,
     /// Looks in a row at which the card sent too little.
     stalls: u32,
     /// Whether it was told at the last look that images are lost.
     losing: bool,
-    /// Why nothing is generated, as far as that was known at the last look, and with which settings.
-    idle: Option<(Settings, String)>,
+}
+
+/// Why what was chosen does nothing.
+fn idle(facts: &Facts, settings: &Settings) -> Option<String> {
+    // As long as images are planned they are still to be seen.
+    let smooth = smooth_idle(settings, facts).filter(|_| facts.stats.factor <= 1);
+    smooth.or_else(|| upscale_note(settings, facts))
 }
 
 impl Reader {
-    /// `totals` counts all images on the screen so far.
-    fn read(
-        &mut self,
-        facts: &Facts,
-        settings: &Settings,
-        load: MacLoad,
-        totals: Totals,
-        now: Instant,
-    ) -> Lines {
-        // After a pause, as when the window was covered, there is nothing to compare with.
-        let before = self
-            .before
-            .replace((totals, now))
-            .filter(|(_, then)| now.saturating_duration_since(*then) < PAUSE);
-        // Counted from one look to the next, so that no moment is left out.
-        let (out, made) = before.map_or(
-            (facts.stats.out_fps, facts.stats.made_fps),
-            |(before, then)| {
-                let time = now.saturating_duration_since(then).as_secs_f32();
-                let rate = |now: u64, before| now.saturating_sub(before) as f32 / time.max(0.001);
-                (
-                    rate(totals.shown, before.shown),
-                    rate(totals.generated, before.generated),
-                )
-            },
-        );
+    fn read(&mut self, facts: &Facts, settings: &Settings, load: MacLoad) -> Lines {
         Lines {
-            line: line(facts, out, made, load),
+            line: line(facts, load),
             note: self.note(facts, settings).unwrap_or_default(),
         }
-    }
-
-    /// Why what was chosen does nothing. In a still picture nobody knows how fast the game runs, so what was so before still
-    /// is, or the line would come and go.
-    fn idle(&mut self, facts: &Facts, settings: &Settings) -> Option<String> {
-        let before = self.idle.take().filter(|(with, _)| with == settings);
-        let unknown = facts.stats.content == ContentRate::Unknown;
-        // As long as images are planned they are still to be seen.
-        let now = smooth_idle(settings, facts).filter(|_| facts.stats.factor <= 1);
-        let now = now.map(|why| (settings.clone(), why));
-        self.idle = now.or(before.filter(|_| unknown));
-        let smooth = self.idle.as_ref().map(|(_, why)| why.clone());
-        smooth.or_else(|| upscale_note(settings, facts))
     }
 
     fn note(&mut self, facts: &Facts, settings: &Settings) -> Option<String> {
@@ -114,7 +76,7 @@ impl Reader {
         } else {
             self.stalls = 0;
         }
-        let idle = self.idle(facts, settings);
+        let idle = idle(facts, settings);
         let lost = facts.stats.lost_pct;
         self.losing = lost > if self.losing { LOST.1 } else { LOST.0 };
         if facts.stats.trouble == Some(Trouble::Drawing) {
@@ -132,30 +94,23 @@ impl Reader {
 }
 
 /// What the game makes and, while images are generated, what the screen shows of it, both in the last second, the delay from
-/// the card to the screen, and how busy the Mac is. What is not known is left out. `made` of the `out` images were generated.
-fn line(facts: &Facts, out: f32, made: f32, load: MacLoad) -> String {
-    let stats = &facts.stats;
-    let delay = delay_ms(facts).unwrap_or(0.0).round() as u32;
-    // The time between two looks is not exact, and a display shows no more than it can.
-    let out = out.min(facts.display_hz as f32).round() as u32;
-    if out == 0 && delay == 0 {
+/// the card to the screen, and how busy the Mac is. What is not known is left out.
+fn line(facts: &Facts, load: MacLoad) -> String {
+    let figures = &facts.figures;
+    let delay = figures.delay_ms.unwrap_or(0.0).round() as u32;
+    if figures.out_fps < 0.5 && delay == 0 {
         return String::new();
     }
     let digits = facts.display_hz.to_string().len();
-    let mut line = match stats.game_fps {
-        // A card sends 60 frames per second of a game with 30, each twice. Without generated ones that is still 30.
-        // Of some pictures nothing is made, as when they move too fast, however much is planned.
-        Some(game) if made < 1.0 => {
-            format!("{} fps", padded((game.round() as u32).min(out), 2))
+    let mut line = match figures.rates(facts.display_hz) {
+        (Some(game), None) => format!("{} fps", padded(game, 2)),
+        (Some(game), Some(out)) => {
+            format!("{} \u{2192} {} fps", padded(game, 2), padded(out, digits))
         }
-        Some(game) => format!(
-            "{} \u{2192} {} fps",
-            padded(game.round() as u32, 2),
-            padded(out, digits)
-        ),
-        None => format!("{out} fps"),
+        (None, Some(out)) => format!("{out} fps"),
+        (None, None) => STILL.to_owned(),
     };
-    if delay > 0 && stats.unsynced {
+    if delay > 0 && facts.stats.unsynced {
         let about = format!("~{delay}");
         line += &format!("   {about:\u{2007}>3} ms");
     } else if delay > 0 {
@@ -276,7 +231,8 @@ define_class!(
 );
 
 impl Corner {
-    fn new(mtm: MainThreadMarker, drawing: Drawing) -> Retained<Corner> {
+    /// `what` is its name for who cannot see it.
+    fn new(mtm: MainThreadMarker, drawing: Drawing, what: &str) -> Retained<Corner> {
         let this: Allocated<Self> = Self::alloc(mtm);
         let this = this.set_ivars(RefCell::new(drawing));
         // SAFETY: NSView's init has this signature.
@@ -285,8 +241,13 @@ impl Corner {
         this.setAccessibilityElement(true);
         // SAFETY: a constant that AppKit defines.
         this.setAccessibilityRole(Some(unsafe { NSAccessibilityStaticTextRole }));
-        this.setAccessibilityLabel(Some(&NSString::from_str("Statistik")));
+        this.setAccessibilityLabel(Some(&NSString::from_str(what)));
         this
+    }
+
+    fn say(&self, text: &str) {
+        // SAFETY: the value of a static text is a string.
+        unsafe { self.setAccessibilityValue(Some(&NSString::from_str(text))) };
     }
 
     fn show(&self, drawing: Drawing) {
@@ -311,18 +272,15 @@ impl Statistics {
         self.shown.borrow().is_some()
     }
 
-    /// Shows the numbers of this moment in the corner of `view`, for which it may be called more often than they
-    /// change. `totals` counts all images on the screen so far.
-    pub fn show(&self, facts: &Facts, settings: &Settings, totals: Totals, view: &NSView) {
-        let now = Instant::now();
+    /// Shows the figures in the corner of `view`, for which it may be called more often than they change.
+    pub fn show(&self, facts: &Facts, settings: &Settings, view: &NSView) {
         let mut reader = self.reader.borrow_mut();
-        if let Some((_, then)) = reader.before
-            && now.saturating_duration_since(then) < EVERY
-        {
+        if facts.figures.at.is_none() || reader.at == facts.figures.at {
             return;
         }
+        reader.at = facts.figures.at;
         let load = self.mac.borrow_mut().get_or_insert_with(Mac::new).load();
-        let lines = reader.read(facts, settings, load, totals, now);
+        let lines = reader.read(facts, settings, load);
         drop(reader);
         if lines.line.is_empty() {
             return self.hide();
@@ -338,7 +296,7 @@ impl Statistics {
                 corner
             }
             None => {
-                let corner = Corner::new(view.mtm(), drawing);
+                let corner = Corner::new(view.mtm(), drawing, "Statistik");
                 view.addSubview(&corner);
                 // Clear of the camera in fullscreen. The title bar is not a part of the view.
                 let safe = view.safeAreaLayoutGuide();
@@ -354,9 +312,7 @@ impl Statistics {
             }
         };
         let Lines { line, note } = &lines;
-        let said = NSString::from_str(format!("{line}\n{note}").trim_end());
-        // SAFETY: the value of a static text is a string.
-        unsafe { corner.setAccessibilityValue(Some(&said)) };
+        corner.say(format!("{line}\n{note}").trim_end());
         *shown = Some((corner, lines));
     }
 
@@ -369,12 +325,23 @@ impl Statistics {
     }
 }
 
-/// Names the two halves of the window while they are compared.
+/// Whether the statistics and the names of the halves have room beside each other in a view of this width.
+pub fn fits_beside_halves(width: f64) -> bool {
+    width >= 2.0 * (EDGE.0 + WIDEST + HALF)
+}
+
+/// How wide the line of the statistics can get, and what the left half is called.
+const WIDEST: f64 = 320.0;
+const HALF: f64 = 100.0;
+
+/// The names of the two halves while they are compared, at the top, on both sides of the line between them.
 #[derive(Default)]
-pub struct Halves(RefCell<Option<[(Retained<Corner>, String); 2]>>);
+pub struct Halves(RefCell<Option<[Named; 2]>>);
+
+type Named = (Retained<Corner>, String);
 
 impl Halves {
-    /// What the left half is and what the right one, for which it may be called more often than they change.
+    /// It may be called more often than they change.
     pub fn show(&self, texts: [String; 2], view: &NSView) {
         let drawing = |text: &str| {
             Drawing::new(&Lines {
@@ -387,37 +354,28 @@ impl Halves {
             for ((corner, before), text) in shown.iter_mut().zip(texts) {
                 if *before != text {
                     corner.show(drawing(&text));
+                    corner.say(&text);
                     *before = text;
                 }
             }
             return;
         }
-        let mut quarter = 0.5;
-        *shown = Some(texts.map(|text| {
-            let corner = Corner::new(view.mtm(), drawing(&text));
+        let made = texts.map(|text| {
+            let corner = Corner::new(view.mtm(), drawing(&text), "Bandingkan");
+            corner.say(&text);
             view.addSubview(&corner);
-            let safe = view.safeAreaLayoutGuide();
-            // SAFETY: both have a middle.
-            let middle = unsafe {
-                NSLayoutConstraint::constraintWithItem_attribute_relatedBy_toItem_attribute_multiplier_constant(
-                    &corner,
-                    NSLayoutAttribute::CenterX,
-                    NSLayoutRelation::Equal,
-                    Some(view),
-                    NSLayoutAttribute::CenterX,
-                    quarter,
-                    0.0,
-                )
-            };
-            quarter += 1.0;
-            activate(&[
-                middle,
-                corner
-                    .topAnchor()
-                    .constraintEqualToAnchor_constant(&safe.topAnchor(), EDGE.1 - BLEED),
-            ]);
+            let top = view.safeAreaLayoutGuide().topAnchor();
+            activate(&[corner
+                .topAnchor()
+                .constraintEqualToAnchor_constant(&top, EDGE.1 - BLEED)]);
             (corner, text)
-        }));
+        });
+        let middle = view.centerXAnchor();
+        activate(&[
+            made[0].0.trailingAnchor().constraintEqualToAnchor(&middle),
+            made[1].0.leadingAnchor().constraintEqualToAnchor(&middle),
+        ]);
+        *shown = Some(made);
     }
 
     pub fn hide(&self) {
@@ -429,10 +387,13 @@ impl Halves {
 
 #[cfg(test)]
 mod tests {
+    use b30_core::cadence::ContentRate;
     use b30_core::settings::OutputFps;
     use b30_media::{CaptureMode, Slow, SourceStatus, Stats};
 
     use super::*;
+    use crate::figures::{Counter, Figures};
+    use crate::text::LastRate;
 
     /// As wide as a digit.
     const BLANK: char = '\u{2007}';
@@ -449,8 +410,10 @@ mod tests {
     }
 
     fn facts(stats: Stats) -> Facts {
+        let figures = Counter::default().look(&stats, None, Default::default(), Instant::now());
         Facts {
             stats,
+            figures: figures.unwrap(),
             display_hz: 120,
             ..Default::default()
         }
@@ -526,6 +489,17 @@ mod tests {
         }
     }
 
+    /// Both are at the top. In a small window there is not enough of it for both.
+    #[test]
+    fn the_names_of_the_halves_do_not_lie_on_the_statistics() {
+        let width = |text: &str| Drawing::new(&lines(text, "")).size().width - 2.0 * BLEED;
+        let statistics = width("120 \u{2192} 120 fps   ~188 ms   CPU 100%   GPU 100%");
+        assert!(statistics <= WIDEST, "{statistics}");
+        let left = width("Asli, 120 fps") + BLEED;
+        assert!(left <= HALF, "{left}");
+        assert!(fits_beside_halves(1280.0) && !fits_beside_halves(640.0));
+    }
+
     #[test]
     fn nothing_jumps_when_digits_change() {
         let width = |text: &str| Drawing::new(&lines(text, "")).size().width;
@@ -542,10 +516,7 @@ mod tests {
 
     /// With a blank in the place of every digit that is missing, as a normal character.
     fn line(facts: &Facts, load: MacLoad) -> String {
-        let Stats {
-            out_fps, made_fps, ..
-        } = facts.stats;
-        super::line(facts, out_fps, made_fps, load).replace(BLANK, "_")
+        super::line(facts, load).replace(BLANK, "_")
     }
 
     #[test]
@@ -644,9 +615,7 @@ mod tests {
                 fourcc: u32::from_be_bytes(*b"420v"),
                 compressed: true,
             });
-            let now = Instant::now();
-            let mut reader = Reader::default();
-            let lines = reader.read(&facts, &settings, LOAD, Totals::default(), now);
+            let lines = Reader::default().read(&facts, &settings, LOAD);
             lines.note.contains("baru bisa sampai 1080p")
         };
         use b30_core::settings::FrameGenMode::{Direct, Smooth};
@@ -662,6 +631,7 @@ mod tests {
     fn what_does_nothing_is_told_and_stays_in_a_still_picture() {
         let mut settings = Settings::default();
         let mut reader = Reader::default();
+        let mut last = LastRate::default();
         let mut note = |settings: &Settings, content| {
             let mut facts = facts(Stats {
                 content,
@@ -669,11 +639,12 @@ mod tests {
                 ..stats(Some(60.0), 60.0, 24.0)
             });
             facts.smooth.engine = b30_media::FrameGenEngine::Apple;
+            facts.last_rate = last.see(settings, &facts);
             reader.note(&facts, settings).unwrap_or_default()
         };
         assert_eq!(note(&settings, ContentRate::F30), "");
         assert_eq!(note(&settings, ContentRate::Unknown), "");
-        let plain = "Game sudah 60 fps, jadi tampil apa adanya tanpa tambahan delay.";
+        let plain = "Game sudah 60 fps, jadi tampil apa adanya. Pilih Direct supaya gambarnya 4K.";
         for content in [ContentRate::F60, ContentRate::Unknown, ContentRate::Unknown] {
             assert_eq!(note(&settings, content), plain);
         }
@@ -688,55 +659,54 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(note(&settings, ContentRate::F60), plain);
-        let upscale = "Upscale belum jalan di Smooth, hanya di Direct.";
+        let upscale = upscale_note(&settings, &Facts::default()).unwrap_or_default();
         assert_eq!(note(&settings, ContentRate::F30), upscale);
     }
 
+    /// A flame that flickers in a pause makes a few new pictures a second, which nobody should take for the rate of the game.
     #[test]
-    fn images_are_counted_from_one_look_to_the_next() {
-        let start = Instant::now();
-        let mut reader = Reader::default();
-        let mut line = |shown, ms| {
-            let now = start + Duration::from_millis(ms);
-            let facts = facts(stats(None, 77.0, 0.0));
-            let settings = Settings::default();
-            let totals = Totals {
-                shown,
-                ..Totals::default()
-            };
-            let lines = reader.read(&facts, &settings, MacLoad::default(), totals, now);
-            lines.line
-        };
-        // There is nothing to compare with yet.
-        assert_eq!(line(5_000, 0), "77 fps");
-        assert_eq!(line(5_118, 1_000), "118 fps");
-        assert_eq!(line(5_190, 2_200), "60 fps");
-        assert_eq!(line(5_190, 3_200), "");
-        // Covered by another window for a minute.
-        assert_eq!(line(5_200, 63_200), "77 fps");
-        assert_eq!(line(5_320, 64_200), "120 fps");
+    fn a_still_picture_has_no_rate() {
+        let facts = facts(Stats {
+            still: true,
+            ..stats(None, 120.0, 24.0)
+        });
+        assert_eq!(line(&facts, MacLoad::default()), "diam   24 ms");
+    }
 
-        // As are those that were generated, whatever was planned or counted before.
-        let mut reader = Reader::default();
-        let mut line = |shown, generated, s| {
-            let stats = Stats {
-                made_fps: 60.0,
-                ..stats(Some(30.0), 77.0, 0.0)
-            };
-            let totals = Totals {
-                shown,
-                generated,
-                ..Totals::default()
-            };
-            let now = start + Duration::from_secs(s);
-            let settings = Settings::default();
-            let lines = reader.read(&facts(stats), &settings, MacLoad::default(), totals, now);
-            lines.line.replace(BLANK, "_")
+    /// Both are on the screen together while the controls are.
+    #[test]
+    fn the_corner_and_the_line_above_the_controls_show_the_same() {
+        for (game_fps, out_fps, made_fps) in [
+            (30.0, 60.0, 30.0),
+            (30.0, 34.0, 4.0),
+            (30.0, 60.0, 0.0),
+            (59.9, 41.0, 0.0),
+            (60.0, 121.0, 59.0),
+        ] {
+            let mut facts = facts(Stats {
+                made_fps,
+                factor: 2,
+                ..stats(Some(game_fps), out_fps, 24.0)
+            });
+            facts.status.state = b30_core::source_state::SourceState::Live;
+            // More was counted since then, which neither shows before the other.
+            facts.stats.out_fps = 99.0;
+            let corner = line(&facts, MacLoad::default()).replace('_', "");
+            let [_, rate, delay] = crate::text::status_line(&facts);
+            let delay = delay.trim_start_matches("delay app ");
+            let above = format!("{}   {delay}", rate.replace("ke", "\u{2192}"));
+            assert_eq!(corner, above);
+        }
+    }
+
+    #[test]
+    fn nothing_is_shown_without_a_figure() {
+        let nothing = Facts {
+            display_hz: 120,
+            ..Facts::default()
         };
-        assert_eq!(line(500, 200, 0), "30 \u{2192} _77 fps");
-        assert_eq!(line(560, 230, 1), "30 \u{2192} _60 fps");
-        assert_eq!(line(590, 230, 2), "30 fps");
-        assert_eq!(line(645, 255, 3), "30 \u{2192} _55 fps");
+        assert_eq!(nothing.figures, Figures::default());
+        assert_eq!(line(&nothing, LOAD), "");
     }
 
     #[test]
@@ -751,9 +721,7 @@ mod tests {
                 display_hz: if promotion_off { 60 } else { 120 },
                 ..facts(stats)
             };
-            Reader::default()
-                .read(&facts, &settings, LOAD, Totals::default(), Instant::now())
-                .note
+            Reader::default().read(&facts, &settings, LOAD).note
         };
         use OutputFps::{F60, F120};
         let good = stats(Some(30.0), 120.0, 18.0);

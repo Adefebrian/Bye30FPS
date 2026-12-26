@@ -6,19 +6,23 @@ mod appleflow;
 mod applegen;
 mod applequick;
 mod audio;
+mod awake;
 mod capture;
 mod change;
+#[cfg(feature = "measure")]
+mod chart;
 mod damage;
 mod demo;
 mod detail;
 mod display;
-mod enhance;
 mod frame;
 mod framegen;
 mod generator;
+mod glow;
 mod governor;
 mod gpu;
 mod guard;
+mod headroom;
 #[cfg(feature = "measure")]
 mod held;
 mod hybrid;
@@ -29,12 +33,17 @@ mod measure;
 mod meter;
 mod modes;
 mod motion;
+mod motiontest;
+mod neuralnet;
 mod pipeline;
 mod processor;
 mod renderer;
+mod response;
 mod source;
 mod still;
 mod synthetic;
+#[cfg(feature = "measure")]
+mod threads;
 mod upscale;
 
 pub use applechoice::AppleWay;
@@ -43,6 +52,7 @@ pub use audio::{
     AudioInput, AudioOutput, Controls, Sound, SoundLink, SoundState, SoundStats, SoundStatus,
     pair_audio_input,
 };
+pub use awake::{keep_awake, kept_awake};
 pub use capture::{
     CameraAccess, Capture, CaptureStats, DeviceInfo, DeviceKind, FrameSink, camera_access, now_ns,
     request_camera_access, run_main_loop,
@@ -55,8 +65,7 @@ pub use generator::{SMOOTH_PIXELS, able, generates, params, quality};
 pub use governor::Slow;
 pub use gpu::{CommandBuffer, ComputePipeline, Gpu, Library};
 pub use guard::guard;
-#[cfg(feature = "measure")]
-pub use measure::RealFrame;
+pub use headroom::Headroom;
 #[cfg(feature = "measure")]
 pub use held::Held;
 pub use levels::Levels;
@@ -68,11 +77,18 @@ pub use modes::{
     rank_modes,
 };
 pub use motion::{MotionEstimator, MotionField};
+pub use motiontest::{MotionSpeed, test_lanes};
+pub use neuralnet::{NeuralNet, Side, Weights};
 pub use pipeline::{Condition, Pipeline, enlarges, plan_input};
-pub use renderer::{Look, Renderer};
+pub use renderer::{Look, Push, Renderer};
+pub use response::{Responds, Rhythm, Strength, is_slow_panel};
 pub use source::{Damage, ModeTrial, Source, SourceConfig, SourceStatus, probe_mode};
 pub use synthetic::{Rect, SyntheticScene};
-pub use upscale::{Started, UpscaleEngine, Upscaled, Upscaler};
+#[cfg(feature = "measure")]
+pub use threads::Threads;
+pub use upscale::{
+    Cells, DetailNet, Restored, Restorer, Started, UpscaleBase, UpscaleEngine, Upscaled, Upscaler,
+};
 
 /// What can go wrong between us and the Apple frameworks.
 #[derive(Clone, Debug, PartialEq)]
@@ -124,6 +140,12 @@ pub enum MediaError {
     },
     /// AVFoundation refused. Holds its message.
     Capture(String),
+    /// Core ML refused, or a file for it could not be written. Holds the message.
+    CoreMl(String),
+    /// Core ML would run the network on the CPU.
+    NoNeuralEngine,
+    /// The weights of a network cannot be used, for this reason.
+    Weights(&'static str),
 }
 
 impl std::fmt::Display for MediaError {
@@ -166,6 +188,11 @@ impl std::fmt::Display for MediaError {
                 write!(f, "asked the capture device for {asked}, got {got}")
             }
             Self::Capture(message) => write!(f, "capture error: {message}"),
+            Self::CoreMl(message) => write!(f, "Core ML: {message}"),
+            Self::NoNeuralEngine => {
+                write!(f, "the network does not run on the Neural Engine")
+            }
+            Self::Weights(why) => write!(f, "weights of a network: {why}"),
         }
     }
 }

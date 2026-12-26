@@ -16,7 +16,7 @@ pub(super) struct Fast {
 
 /// How much the frame is sharpened before it is enlarged. In the middle the picture was closest to the original on real
 /// frames of a game, and slow pans change less from frame to frame than through a bilinear filter.
-fn sharpening(sharpness: f32) -> f32 {
+pub(super) fn sharpening(sharpness: f32) -> f32 {
     0.08 + 0.32 * sharpness
 }
 

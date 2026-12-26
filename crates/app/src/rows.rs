@@ -2,11 +2,13 @@
 
 use b30_core::settings::{
     Aspect, ColorRange, ContentOverride, FrameGenMode, HudProtection, Margin, MotionLimit,
-    MotionQuality, OutputFps, Preset, Section, Settings, Signal, Upscale,
+    MotionQuality, OutputFps, Preset, Response, ScreenSync, Section, Settings, Signal, Upscale,
 };
-use b30_media::{CaptureMode, DeviceKind, SoundState, rank_modes};
+use b30_core::source_state::SourceState;
+use b30_media::{CaptureMode, DeviceKind, FrameGenEngine, SoundState, rank_modes};
 
 use crate::feed::asked;
+use crate::light::{self, Glow};
 use crate::text::{self, Facts};
 
 /// What a button does.
@@ -14,6 +16,12 @@ use crate::text::{self, Facts};
 pub enum Command {
     SearchModes,
     MicrophoneSettings,
+    /// Opens the test picture, or leaves it.
+    MotionTest,
+    /// Sets the picture sliders as they were before this version put them back.
+    OldSliders,
+    /// Takes the signal that the game does better with, see [`text::BETTER`].
+    BetterSignal,
 }
 
 pub enum Kind {
@@ -39,8 +47,14 @@ pub enum Kind {
         get: fn(&Settings) -> &str,
         set: fn(&mut Settings, &str),
     },
-    /// The last one says whether there is anything to do it with.
-    Button(&'static str, Command, fn(&Facts) -> bool),
+    Button {
+        /// It has one of these, the one with this number now.
+        titles: &'static [&'static str],
+        now: fn(&Facts) -> usize,
+        what: Command,
+        /// Whether there is anything to do it with.
+        can: fn(&Facts) -> bool,
+    },
 }
 
 pub struct Row {
@@ -51,7 +65,10 @@ pub struct Row {
     /// Why the choice changes nothing now that another one would not, and what to do. No setting may do nothing without
     /// saying so.
     idle: fn(&Settings, &Facts) -> Option<String>,
+    /// Not where it can never do anything, as on a Mac that cannot do it.
     pub shown: fn(&Settings, &Facts) -> bool,
+    /// Its place among the few that most people want, which are always there. The others are folded away.
+    pub main: Option<u8>,
     pub kind: Kind,
 }
 
@@ -60,61 +77,54 @@ impl Row {
         Row { idle, ..self }
     }
 
+    const fn only(self, shown: fn(&Settings, &Facts) -> bool) -> Row {
+        Row { shown, ..self }
+    }
+
+    const fn main(self, place: u8) -> Row {
+        Row {
+            main: Some(place),
+            ..self
+        }
+    }
+
     /// Empty if there is nothing to say.
+    /// The same in one sentence, for the few that are always there. Why it does nothing is said in full.
+    pub fn brief(&self, settings: &Settings, facts: &Facts) -> String {
+        let hint = self.hint(settings, facts);
+        if self.main.is_none() || (self.idle)(settings, facts).is_some() {
+            return hint;
+        }
+        match hint.split_once(". ") {
+            Some((first, _)) => format!("{first}."),
+            None => hint,
+        }
+    }
+
     pub fn hint(&self, settings: &Settings, facts: &Facts) -> String {
         (self.idle)(settings, facts).unwrap_or_else(|| (self.about)(settings, facts))
     }
 }
 
-/// Groups with lines of buttons.
-pub const PRESETS: [(&str, &[[Preset; 3]]); 2] = {
-    use Preset::*;
-    [
-        ("Umum", &[[Kompetitif, Seimbang, Sinematik]]),
-        (
-            "Per game",
-            &[[OpenWorld, Olahraga, Rpg], [Balapan, Shooter, Fighting]],
-        ),
-    ]
-};
-
 pub struct PresetText {
     pub title: &'static str,
+    /// What it is good at. What it only does on some Macs or with some cards is in [`preset_extra`].
     about: &'static str,
     /// What to choose on the console. General, because it is different in every game.
-    pub advice: &'static str,
+    advice: &'static str,
 }
 
+/// What is said here has to be true with any card. What depends on it is in [`text::promise`].
 pub const fn preset_text(preset: Preset) -> PresetText {
     let (title, about, advice) = match preset {
-        Preset::Kompetitif => (
-            "Kompetitif",
-            "Tanpa frame buatan, delay paling kecil.",
-            "Di PS5, pilih mode Performance atau 120 fps kalau ada.",
-        ),
-        Preset::Seimbang => (
-            "Seimbang",
-            "Gerakan lebih mulus dengan delay secukupnya.",
-            "Di PS5, pilih mode Performance kalau ada. Game jadi 60 fps asli, tanpa perlu frame buatan.",
-        ),
-        Preset::Sinematik => (
-            "Sinematik",
-            "Gerakan mulus untuk game cerita.",
-            "Di PS5, mode Quality boleh dipakai kalau fps-nya stabil.",
-        ),
         Preset::OpenWorld => (
             "GTA VI & open world",
             "Tetap mulus saat kamera berputar cepat.",
             "Di PS5, pilih mode Performance kalau ada. Game jadi 60 fps asli, tanpa perlu frame buatan.",
         ),
-        Preset::Olahraga => (
-            "Olahraga",
-            "Bola dan pemain yang bergerak cepat ikut mulus.",
-            "Di PS5, pilih mode Performance kalau ada. Game jadi 60 fps asli, bola lebih mudah diikuti.",
-        ),
         Preset::Rpg => (
-            "RPG & petualangan",
-            "Gerakan mulus untuk kamera yang pelan.",
+            "RPG & cerita",
+            "Gambar paling rapi untuk kamera pelan.",
             "Di PS5, mode Quality boleh dipakai kalau fps-nya stabil.",
         ),
         Preset::Balapan => (
@@ -122,14 +132,19 @@ pub const fn preset_text(preset: Preset) -> PresetText {
             "Tetap mulus di tikungan tajam.",
             "Di PS5, pilih mode Performance kalau ada. Game jadi 60 fps asli, gerakan cepat lebih rapi.",
         ),
+        Preset::Olahraga => (
+            "Olahraga",
+            "Gambar terbesar dengan fps asli game.",
+            "Di PS5, pilih mode Performance kalau ada. Bola lebih mudah diikuti.",
+        ),
         Preset::Shooter => (
             "Shooter",
-            "Bidikan secepat mungkin: tanpa frame buatan, delay paling kecil.",
-            "Di PS5, pilih mode Performance atau 120 fps kalau ada.",
+            "Untuk game 120 fps, tanpa frame buatan.",
+            "Di PS5, pilih mode 120 fps kalau ada.",
         ),
         Preset::Fighting => (
             "Fighting",
-            "Tombol secepat mungkin: tanpa frame buatan, delay paling kecil.",
+            "Sinyal paling ringan, tanpa frame buatan.",
             "Di PS5, pilih mode Performance kalau ada.",
         ),
     };
@@ -140,23 +155,58 @@ pub const fn preset_text(preset: Preset) -> PresetText {
     }
 }
 
-/// What this preset adds with the settings that it leaves alone.
-pub fn preset_delay(preset: Preset, settings: &Settings, facts: &Facts) -> String {
+/// What this preset also does here.
+fn preset_extra(preset: Preset, settings: &Settings, facts: &Facts) -> &'static str {
+    match preset {
+        Preset::Rpg if light::idle(settings, facts).is_none() => " Lampu dan api lebih terang.",
+        Preset::Balapan if text::is_enlarging(settings, facts) => " Gambar 1080p diperbesar AI.",
+        _ => "",
+    }
+}
+
+/// What to choose on the console for this preset. Where the game then has 60 frames per second of its own, for which Smooth only
+/// makes the picture smaller, it says so.
+pub fn preset_advice(preset: Preset, settings: &Settings, facts: &Facts) -> String {
+    let settings = with_preset(preset, settings);
+    let advice = preset_text(preset).advice;
+    let real = settings.mode == FrameGenMode::Smooth && advice.contains("60 fps asli");
+    match text::sixty_in_direct(&settings, facts).filter(|_| real) {
+        Some(size) => format!(
+            "Di PS5, pilih mode Performance kalau ada, lalu Direct: 60 fps asli dengan gambar {size}."
+        ),
+        None => advice.to_owned(),
+    }
+}
+
+fn with_preset(preset: Preset, settings: &Settings) -> Settings {
     let mut settings = settings.clone();
     settings.apply_preset(preset);
-    added(&settings, facts)
+    settings
+}
+
+/// What there is to see with this preset, see [`text::promise`].
+pub fn preset_promise(preset: Preset, settings: &Settings, facts: &Facts) -> String {
+    text::promise(&with_preset(preset, settings), facts)
+}
+
+/// What this preset adds with the settings that it leaves alone.
+pub fn preset_delay(preset: Preset, settings: &Settings, facts: &Facts) -> String {
+    added(&with_preset(preset, settings), facts)
 }
 
 /// Two lines about the preset in use, always, so that nothing below them moves.
 pub fn preset_hint(settings: &Settings, facts: &Facts) -> String {
-    let (about, advice) = settings.preset().map_or(
-        (
-            "Custom: setelannya kamu ubah sendiri.",
-            "Pilih preset untuk memakai setelan terbaiknya lagi.",
-        ),
+    let (about, advice) = settings.preset().map_or_else(
+        || {
+            let title = preset_text(settings.chosen_preset()).title;
+            let advice = format!("Klik {title} lagi untuk memakai setelan aslinya.");
+            let about = "Presetnya sudah kamu ubah sendiri.".to_owned();
+            (about, advice)
+        },
         |preset| {
-            let text = preset_text(preset);
-            (text.about, text.advice)
+            let advice = preset_advice(preset, settings, facts);
+            let extra = preset_extra(preset, settings, facts);
+            (format!("{}{extra}", preset_text(preset).about), advice)
         },
     );
     // Those without generated images are there for the least delay.
@@ -164,7 +214,7 @@ pub fn preset_hint(settings: &Settings, facts: &Facts) -> String {
     let quicker = text::quicker_signal(settings, facts).filter(|_| direct);
     let advice = match quicker {
         Some(quicker) => format!("Di PS5, pilih mode Performance. {quicker}"),
-        None => advice.to_owned(),
+        None => advice,
     };
     // Without generated images it comes to the same as those that have none.
     let now = text::smooth_idle(settings, facts)
@@ -174,11 +224,11 @@ pub fn preset_hint(settings: &Settings, facts: &Facts) -> String {
 
 pub fn section_title(section: Section) -> &'static str {
     match section {
-        Section::FrameGen => "Frame Gen",
+        Section::FrameGen => "Gerakan",
         Section::Picture => "Gambar",
-        Section::Latency => "Latency",
-        Section::Input => "Input",
-        Section::Audio => "Audio",
+        Section::Latency => "Delay",
+        Section::Input => "Capture card",
+        Section::Audio => "Suara",
         Section::View => "Tampilan",
     }
 }
@@ -236,8 +286,14 @@ const fn row(
         about,
         idle: |_, _| None,
         shown: |_, _| true,
+        main: None,
         kind,
     }
+}
+
+/// Apple's engine has one quality, keeps text by itself and is in time, so what is about that is only for other Macs.
+fn has_own_engine(_: &Settings, facts: &Facts) -> bool {
+    facts.smooth.engine == FrameGenEngine::Own
 }
 
 pub const ROWS: &[Row] = &[
@@ -245,22 +301,31 @@ pub const ROWS: &[Row] = &[
         Section::FrameGen,
         "Mode",
         |s, f| match s.mode {
+            FrameGenMode::Direct if text::waits(s, f) => {
+                format!("Tanpa frame buatan. {}", text::delay_line(s, f))
+            }
             FrameGenMode::Direct => "Tanpa frame buatan, delay paling kecil.".to_owned(),
-            FrameGenMode::Smooth => format!(
-                "Total delay {} dibanding Direct tanpa cadangan.",
-                added(s, f)
-            ),
+            FrameGenMode::Smooth => {
+                let out = text::comes_out(s, f).map_or(String::new(), |out| format!("{out} "));
+                let delay = added(s, f);
+                format!("{out}Total delay {delay} dibanding Direct tanpa cadangan.")
+            }
         },
         choice!(FrameGenMode, mode, &["Direct", "Smooth"]),
     )
-    .idle(text::smooth_idle),
+    .idle(text::smooth_idle)
+    .main(1),
     row(
         Section::FrameGen,
         "Output",
-        |s, f| text::display_limit(s, f).unwrap_or_default().to_owned(),
+        |s, f| match text::display_limit(s, f) {
+            Some(limit) => limit.to_owned(),
+            None => text::comes_out(s, f).unwrap_or_default(),
+        },
         choice!(OutputFps, output, &["60 fps", "120 fps"]),
     )
-    .idle(text::output_idle),
+    .idle(text::output_idle)
+    .only(text::output_counts),
     row(
         Section::FrameGen,
         "Kualitas gerak",
@@ -276,7 +341,8 @@ pub const ROWS: &[Row] = &[
         },
         choice!(MotionQuality, quality, &["Hemat", "Seimbang", "Tinggi"]),
     )
-    .idle(text::quality_idle),
+    .idle(text::quality_idle)
+    .only(has_own_engine),
     row(
         Section::FrameGen,
         "Batas gerakan cepat",
@@ -294,19 +360,36 @@ pub const ROWS: &[Row] = &[
         |_, _| "Menjaga teks dan ikon yang diam.".to_owned(),
         choice!(HudProtection, hud, &["Off", "Normal", "Kuat"]),
     )
-    .idle(text::hud_idle),
+    .idle(text::hud_idle)
+    .only(has_own_engine),
     row(
         Section::FrameGen,
         "Deteksi fps konten",
         |s, f| match (s.content, text::fps(f.stats.content)) {
-            (ContentOverride::Auto, Some(fps)) => format!("Terbaca {fps} fps."),
-            (ContentOverride::Auto, None) => "Pilih manual kalau Auto salah baca.".to_owned(),
-            _ => "Ini fps asli game, bukan target. Dipakai selama game tidak terbaca lebih lambat."
-                .to_owned(),
+            // The last game is of no interest once its picture is gone.
+            (ContentOverride::Auto, Some(fps)) if f.status.state == SourceState::Live => {
+                format!("Terbaca {fps} fps.")
+            }
+            (ContentOverride::Auto, _) => "Pilih manual kalau Auto salah baca.".to_owned(),
+            _ => text::by_hand_note(s, f).unwrap_or_else(|| {
+                "Ini fps asli game, bukan target. Dipakai selama game tidak terbaca lebih lambat."
+                    .to_owned()
+            }),
         },
         choice!(ContentOverride, content, &["Auto", "30", "40", "60", "120"]),
     )
     .idle(text::content_idle),
+    row(
+        Section::FrameGen,
+        "Tes gerak",
+        |_, f| text::test_hint(f),
+        Kind::Button {
+            titles: &["Buka", text::BACK],
+            now: |f| f.testing.is_some().into(),
+            what: Command::MotionTest,
+            can: |_| true,
+        },
+    ),
     row(
         Section::Picture,
         "Brightness",
@@ -331,35 +414,55 @@ pub const ROWS: &[Row] = &[
         none,
         slider!(gamma, (-100, 100), ""),
     ),
+    Row {
+        shown: |s, f| f.old_sliders.as_ref().is_some_and(|old| !old.are_in(s)),
+        main: Some(0),
+        ..row(
+            Section::Picture,
+            "Slider warna yang lama",
+            |_, f| {
+                let old = f.old_sliders.as_ref();
+                old.map_or(String::new(), |old| {
+                    format!("Dari sebelum warna 2K dan 4K benar: {old}.")
+                })
+            },
+            Kind::Button {
+                titles: &["Kembalikan"],
+                now: |_| 0,
+                what: Command::OldSliders,
+                can: |_| true,
+            },
+        )
+    },
     row(
         Section::Picture,
-        "Ketajaman",
+        "AI Upscale",
+        text::upscale_hint,
+        choice!(Upscale, upscale, &text::UPSCALE),
+    )
+    .idle(text::upscale_idle)
+    .main(3),
+    row(
+        Section::Picture,
+        "Kekuatan upscale",
         |s, f| text::sharpness_hint(s, f).to_owned(),
         slider!(sharpness, (0, 100), "%"),
     )
     .idle(text::sharpness_idle),
     row(
         Section::Picture,
-        "Upscale",
-        text::upscale_hint,
-        choice!(Upscale, upscale, &text::UPSCALE),
+        "Respon layar",
+        text::response_hint,
+        choice!(Response, response, &["Auto", "Mati", "Ringan", "Kuat"]),
     )
-    .idle(text::upscale_idle),
+    .idle(text::response_idle),
     row(
         Section::Picture,
         "Range warna",
-        |s, _| {
-            match s.range {
-                ColorRange::Auto => "Auto membaca sendiri hitam dan putih dari capture card.",
-                ColorRange::Limited => "Hitam jadi abu-abu di mode 2K atau 4K? Kembali ke Auto.",
-                ColorRange::Full => {
-                    "Hanya kalau PS5 diatur ke RGB Full. Kalau hitam jadi abu-abu, kembali ke Auto."
-                }
-            }
-            .to_owned()
-        },
-        choice!(ColorRange, range, &["Auto", "Limited", "Full"]),
-    ),
+        |s, f| text::range_hint(s, f).to_owned(),
+        choice!(ColorRange, range, &["Auto", "Tanpa koreksi", "Full"]),
+    )
+    .idle(text::range_idle),
     row(
         Section::Picture,
         "Aspek",
@@ -368,16 +471,19 @@ pub const ROWS: &[Row] = &[
     )
     .idle(text::aspect_idle),
     row(
+        Section::Picture,
+        "Cahaya HDR",
+        light::hint,
+        choice!(Glow, glow, &light::TITLES),
+    )
+    .idle(light::idle),
+    row(
         Section::Latency,
         "Sinkron layar",
-        |s, _| text::sync_hint(s).to_owned(),
-        Kind::Choice {
-            titles: &["Nyala", "Mati, delay paling kecil"],
-            get: |s| usize::from(!s.screen_sync),
-            set: |s, i| s.screen_sync = i == 0,
-        },
+        text::sync_hint,
+        choice!(ScreenSync, screen_sync, &["Auto", "Hidup", "Mati"]),
     )
-    .idle(|s, _| text::sync_idle(s)),
+    .idle(text::sync_idle),
     row(
         Section::Latency,
         "Buffer cadangan",
@@ -418,15 +524,21 @@ pub const ROWS: &[Row] = &[
         },
         switch!(stutter_guard),
     )
-    .idle(text::guard_idle),
+    .idle(text::guard_idle)
+    .only(has_own_engine),
     row(
         Section::Latency,
         "Turun kualitas otomatis",
-        |s, _| {
-            if s.auto_degrade {
-                "Kualitas gerak atau jumlah frame buatan turun saat Mac kewalahan."
-            } else {
-                "Baru turun kalau sebagian besar gambar telat."
+        |s, f| {
+            // This engine makes all images or none.
+            let all = f.smooth.engine == FrameGenEngine::Apple;
+            match (s.auto_degrade, all) {
+                (true, true) => "Frame buatan dijeda dulu saat Mac kewalahan.",
+                (true, false) => {
+                    "Kualitas gerak atau jumlah frame buatan turun saat Mac kewalahan."
+                }
+                (false, true) => "Baru dijeda kalau sebagian besar gambar telat.",
+                (false, false) => "Baru turun kalau sebagian besar gambar telat.",
             }
             .to_owned()
         },
@@ -476,7 +588,23 @@ pub const ROWS: &[Row] = &[
             },
         },
     )
-    .idle(|s, f| text::signal_idle(s, f).filter(|_| f.status.damage.is_none())),
+    .idle(|s, f| text::signal_idle(s, f).filter(|_| f.status.damage.is_none()))
+    .main(2),
+    Row {
+        shown: |_, f| text::has_purer_signal(f),
+        main: Some(0),
+        ..row(
+            Section::Input,
+            "Sinyal untuk game ini",
+            |_, f| text::better_signal_hint(f),
+            Kind::Button {
+                titles: &[text::BETTER.0],
+                now: |_| 0,
+                what: Command::BetterSignal,
+                can: |_| true,
+            },
+        )
+    },
     row(
         Section::Input,
         "Mode capture",
@@ -495,19 +623,28 @@ pub const ROWS: &[Row] = &[
     row(
         Section::Input,
         "Cari ulang mode",
-        |_, _| {
-            "Mengukur lagi mode card. Gambar berhenti selama itu, paling lama sekitar 40 detik."
-                .to_owned()
+        |s, f| {
+            let forgets = if text::search_forgets(s, f) {
+                " Pilihanmu di Mode capture dihapus."
+            } else {
+                ""
+            };
+            format!(
+                "Mengukur lagi mode card. Gambar berhenti selama itu, paling lama sekitar 40 detik.{forgets}"
+            )
         },
-        Kind::Button("Cari Ulang", Command::SearchModes, |f| {
-            f.status.device.is_some()
-        }),
+        Kind::Button {
+            titles: &["Cari Ulang"],
+            now: |_| 0,
+            what: Command::SearchModes,
+            can: |f| f.status.device.is_some(),
+        },
     ),
     row(
         Section::Audio,
         "Output suara",
         |_, f| {
-            text::silence(&f.sound)
+            text::no_sound(&f.sound)
                 .map_or(String::new(), |text| format!("{text}.").replace("..", "."))
         },
         Kind::List {
@@ -518,35 +655,45 @@ pub const ROWS: &[Row] = &[
     ),
     Row {
         shown: |_, f| f.sound == SoundState::Denied,
+        main: Some(0),
         ..row(
             Section::Audio,
             "Izin mikrofon",
             |_, _| "macOS menganggap suara card sebagai mikrofon.".to_owned(),
-            Kind::Button("Buka System Settings", Command::MicrophoneSettings, |_| {
-                true
-            }),
+            Kind::Button {
+                titles: &["Buka System Settings"],
+                now: |_| 0,
+                what: Command::MicrophoneSettings,
+                can: |_| true,
+            },
         )
     },
     row(
         Section::Audio,
         "Volume",
-        none,
+        |s, _| {
+            let silent = (s.volume == 0).then_some(text::NO_VOLUME);
+            silent.unwrap_or_default().to_owned()
+        },
         slider!(volume, (0, 100), "%"),
     )
-    .idle(|_, f| text::sound_idle(&f.sound)),
+    .idle(|s, f| text::volume_idle(s, &f.sound))
+    .main(4),
     row(
         Section::Audio,
         "Offset suara",
         |s, f| text::sound_delay_hint(&f.sound_stats, s.audio_offset_ms),
         slider!(audio_offset_ms, (-50, 150), " ms"),
     )
-    .idle(|_, f| text::sound_idle(&f.sound)),
+    .idle(|s, f| text::sound_idle(s, &f.sound)),
     row(
         Section::View,
         "Statistik",
         |_, f| text::statistics_hint(f),
         switch!(stats),
-    ),
+    )
+    .idle(text::statistics_idle)
+    .main(5),
     row(
         Section::View,
         "Selalu di atas",
@@ -658,9 +805,10 @@ mod honest;
 #[cfg(test)]
 mod tests {
     use b30_core::cadence::ContentRate;
-    use b30_media::{DeviceInfo, FrameGenEngine, SourceStatus};
+    use b30_media::{DeviceInfo, MotionSpeed, SourceStatus};
 
     use super::*;
+    use crate::store::OldSliders;
 
     fn mode(fps: f64) -> CaptureMode {
         CaptureMode {
@@ -719,11 +867,15 @@ mod tests {
             Kind::List { items, get, set } => {
                 let items = items(settings, facts);
                 assert!(items.iter().any(|(_, value)| value == get(settings)));
-                let (_, last) = items.last().unwrap();
+                let mut others = items.iter().filter(|(_, value)| value != get(settings));
+                let (_, last) = others.next_back().unwrap();
                 set(settings, last);
                 assert_eq!(get(settings), last, "{}", row.label);
             }
-            Kind::Button(..) => return None,
+            Kind::Button { titles, now, .. } => {
+                assert!(now(facts) < titles.len(), "{}", row.label);
+                return None;
+            }
         }
         Some(())
     }
@@ -763,12 +915,44 @@ mod tests {
     #[test]
     fn modes_are_searched_only_on_a_device_that_is_there() {
         let row = ROWS.iter().find(|row| row.label == "Cari ulang mode");
-        let Some(Kind::Button(_, Command::SearchModes, can)) = row.map(|row| &row.kind) else {
+        let Some(Kind::Button { what, can, .. }) = row.map(|row| &row.kind) else {
             panic!("no button");
         };
+        assert_eq!(*what, Command::SearchModes);
         assert!(can(&facts()));
         // As when the window is closed.
         assert!(!can(&Facts::default()));
+    }
+
+    #[test]
+    fn the_button_of_the_test_picture_opens_and_leaves_it() {
+        let row = ROWS.iter().find(|row| row.label == "Tes gerak").unwrap();
+        let Kind::Button {
+            titles, now, can, ..
+        } = &row.kind
+        else {
+            panic!("no button");
+        };
+        // Also without a card.
+        let mut facts = Facts {
+            display_hz: 120,
+            ..Facts::default()
+        };
+        assert!(can(&facts));
+        assert_eq!(titles[now(&facts)], "Buka");
+        let hint = row.hint(&Settings::default(), &facts);
+        assert!(hint.contains("30, 60 dan 120 fps"), "{hint}");
+        facts.testing = Some(MotionSpeed::Cepat);
+        assert_eq!(titles[now(&facts)], "Kembali ke game");
+        let hint = row.hint(&Settings::default(), &facts);
+        assert!(hint.contains("Esc"), "{hint}");
+        // Such a display has no lane of 120.
+        (facts.testing, facts.display_hz) = (None, 60);
+        let hint = row.hint(&Settings::default(), &facts);
+        assert!(
+            hint.contains("30 dan 60 fps") && !hint.contains("120"),
+            "{hint}"
+        );
     }
 
     #[test]
@@ -817,6 +1001,11 @@ mod tests {
             (title, items.len())
         };
         let mut s = Settings::default();
+        // Its own signal, though this card has none so large.
+        assert_eq!(shown(&s), ("4K 60 fps, tidak ada di card".to_owned(), 6));
+        set(&mut s, "auto");
+        assert_eq!(shown(&s), ("Auto, gambar terbesar".to_owned(), 6));
+        set(&mut s, "1080p60");
         assert_eq!(shown(&s), ("1080p 60 fps, tanpa kompresi".to_owned(), 6));
         s.capture_mode = mode(60.0).to_text();
         assert_eq!(shown(&s), ("1920 x 1080, 60 fps (pilihanmu)".to_owned(), 7));
@@ -844,6 +1033,19 @@ mod tests {
             rows.map(|r| r.label).collect()
         };
         assert!(!shown(&facts()).contains(&"Izin mikrofon"));
+        // The sliders from before, until they are set like that again.
+        let label = "Slider warna yang lama";
+        assert!(!shown(&facts()).contains(&label));
+        let old = OldSliders::parse("Gamma 6, Saturation 39").unwrap();
+        let mut veiled = facts();
+        veiled.old_sliders = Some(old.clone());
+        assert!(shown(&veiled).contains(&label));
+        let row = ROWS.iter().find(|r| r.label == label).unwrap();
+        let hint = row.hint(&Settings::default(), &veiled);
+        assert!(hint.ends_with("Gamma 6, Saturation 39."), "{hint}");
+        let mut settings = Settings::default();
+        old.bring_back(&mut settings);
+        assert!(!(row.shown)(&settings, &veiled));
         let denied = Facts {
             sound: SoundState::Denied,
             ..Default::default()
@@ -860,12 +1062,14 @@ mod tests {
         let mut s = Settings::default();
         assert!(hint("Mode", &s).contains("+17 ms"));
         assert!(hint("Buffer cadangan", &s).contains("+8 ms"));
-        s.mode = FrameGenMode::Direct;
-        assert!(hint("Buffer cadangan", &s).contains("Di Direct hanya dipakai kalau"));
+        (s.mode, s.upscale) = (FrameGenMode::Direct, Upscale::Off);
+        assert!(hint("Buffer cadangan", &s).contains("Di Direct hanya dipakai selama AI"));
         s.upscale = Upscale::Neural;
         assert!(hint("Buffer cadangan", &s).contains("+8 ms"));
-        assert!(hint("Sinkron layar", &s).contains("Kalau mati"));
-        s.screen_sync = false;
+        assert!(hint("Sinkron layar", &s).contains("selama gambar utuh"));
+        s.screen_sync = ScreenSync::Hidup;
+        assert!(hint("Sinkron layar", &s).contains("selalu utuh"));
+        s.screen_sync = ScreenSync::Mati;
         assert!(hint("Buffer cadangan", &s).contains("Sinkron layar mati"));
         assert!(hint("Sinkron layar", &s).contains("sobek"));
         (s.mode, s.upscale) = (FrameGenMode::Smooth, Upscale::Off);
@@ -893,8 +1097,6 @@ mod tests {
 
     #[test]
     fn every_preset_is_offered_with_its_delay_and_advice() {
-        let offered = PRESETS.iter().flat_map(|(_, lines)| *lines).flatten();
-        assert!(offered.eq(Preset::ALL));
         for &p in Preset::ALL {
             let mut s = Settings::default();
             s.apply_preset(p);
@@ -926,17 +1128,36 @@ mod tests {
                 "{hint}"
             );
         }
+        // The game mode that they ask for has 60 frames of its own, and Direct shows them larger.
+        let advice = |signal, facts: &Facts| {
+            let s = Settings {
+                signal,
+                ..Settings::default()
+            };
+            preset_advice(Preset::OpenWorld, &s, facts)
+        };
+        let plain = preset_text(Preset::OpenWorld).advice;
+        assert_eq!(advice(Signal::Uhd60, &game), plain, "this card has no 4K");
+        game.status.device = None;
+        let larger =
+            "Di PS5, pilih mode Performance kalau ada, lalu Direct: 60 fps asli dengan gambar 4K.";
+        assert_eq!(advice(Signal::Uhd60, &game), larger);
+        assert_eq!(advice(Signal::Fhd60, &game), plain);
+        // Smooth makes 120 of it with this engine.
+        assert_eq!(advice(Signal::Uhd60, &facts()), plain);
         let mut s = Settings {
             limit: MotionLimit::Rendah,
             ..Settings::default()
         };
-        assert!(preset_hint(&s, &facts()).starts_with("Custom"));
+        let changed = preset_hint(&s, &facts());
+        assert!(changed.starts_with("Presetnya sudah kamu ubah sendiri."));
+        assert!(changed.ends_with("Klik GTA VI & open world lagi untuk memakai setelan aslinya."));
         // What a preset does not set counts as well.
         s.stutter_guard = true;
-        let more = preset_delay(Preset::Seimbang, &s, &facts());
+        let more = preset_delay(Preset::OpenWorld, &s, &facts());
         assert_ne!(
             more,
-            preset_delay(Preset::Seimbang, &Settings::default(), &facts())
+            preset_delay(Preset::OpenWorld, &Settings::default(), &facts())
         );
     }
 }

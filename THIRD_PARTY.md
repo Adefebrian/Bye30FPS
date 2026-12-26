@@ -37,30 +37,11 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## AMD FidelityFX Super Resolution 1
+## Real-ESRGAN (as a teacher, nothing of it ships)
 
-- URL: https://github.com/GPUOpen-Effects/FidelityFX-FSR
-- License: MIT
-- Adapted: the enlarging along edges (EASU) in `crates/media/shaders/enhance.metal`.
-
-```text
-Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved.
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
-```
+- URL: https://github.com/xinntao/Real-ESRGAN
+- License: BSD 3-Clause, Copyright (c) 2021, Xintao Wang
+- Used: its published model `realesr-general-x4v3` made the pictures that our own network was trained to come close
+  to. The network, its training and its weights in `crates/media/weights/detail.weights` are ours, made from
+  recordings of the capture card and from drawn pictures. Neither code nor weights of Real-ESRGAN are in this
+  repository or in the app.

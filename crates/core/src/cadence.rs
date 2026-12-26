@@ -223,6 +223,12 @@ impl Cadence {
         self.forced = possible.map(ContentRate::from_fps);
     }
 
+    /// Whether it has seen enough frames to tell repeats from new ones. Too few say nothing about the floor yet: 0.2 s pass
+    /// through as new.
+    pub fn tells_repeats(&self) -> bool {
+        self.window.len() > self.window_len / 2
+    }
+
     /// Takes the change of the frame that just arrived.
     pub fn read(&mut self, d: Change) -> Reading {
         let moved = match d.changed {
@@ -240,8 +246,7 @@ impl Cadence {
 
         let mut new = true;
         let mut detected = ContentRate::Unknown;
-        // Too few frames say nothing about the floor yet: 0.2 s pass through as new.
-        if self.window.len() > self.window_len / 2 {
+        if self.tells_repeats() {
             if let Some((rate, last_is_new)) = self.duplicate_pattern() {
                 (detected, new) = (rate, last_is_new);
             } else {

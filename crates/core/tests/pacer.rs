@@ -215,8 +215,8 @@ fn a_generated_image_finds_its_place_before_the_real_frame() {
     assert_eq!(p.take(4), Take::New("a"));
     // The real frame does not wait for the images before it, nor they for each other.
     p.push("b", 8, true);
-    assert_eq!(p.insert("3/4", 7.into()), Ok(()));
-    assert_eq!(p.insert("1/4", 5.into()), Ok(()));
+    assert_eq!(p.insert("3/4", 7.into(), 7), Ok(()));
+    assert_eq!(p.insert("1/4", 5.into(), 5), Ok(()));
     let shown: Vec<_> = (5..=8).map(|slot| p.take(slot)).collect();
     use Take::*;
     assert_eq!(shown, [New("1/4"), Repeat, New("3/4"), New("b")]);
@@ -232,16 +232,19 @@ fn an_image_that_is_finished_too_late_is_left_out() {
     p.push("b", 8, true);
     assert_eq!(p.take(5), Take::Repeat);
     assert_eq!(p.take(6), Take::Repeat);
-    assert!(p.insert("two late", 5.into()).is_err());
+    assert!(p.insert("two late", 5.into(), 5).is_err());
     lead.on_refresh(&mut p, 0);
     assert_eq!((p.missed(), lead.lead_ns()), (1, 0));
-    assert!(p.insert("excused", Slot::from(6).excused()).is_err());
+    assert!(p.insert("excused", Slot::from(6).excused(), 6).is_err());
     lead.on_refresh(&mut p, 0);
     assert_eq!((p.missed(), lead.lead_ns()), (2, 0));
-    assert!(p.insert("late", 6.into()).is_err());
+    assert!(p.insert("late", 6.into(), 6).is_err());
     lead.on_refresh(&mut p, 0);
     assert_eq!((p.missed(), lead.lead_ns()), (3, STEP));
-    assert!(p.insert("in the slot of a real frame", 8.into()).is_err());
+    assert!(
+        p.insert("in the slot of a real frame", 8.into(), 8)
+            .is_err()
+    );
     assert_eq!((p.missed(), p.len()), (3, 1));
     // One that was not even begun counts just the same.
     p.miss(5.into());
@@ -251,6 +254,74 @@ fn an_image_that_is_finished_too_late_is_left_out() {
     p.miss(6.into());
     lead.on_refresh(&mut p, 200 * MS);
     assert_eq!((p.missed(), lead.lead_ns()), (6, 2 * STEP));
+}
+
+/// With four refreshes for each frame of the game an image between two of them has two. When it comes too late for the first,
+/// it is still what belongs on the screen at the second.
+#[test]
+fn a_late_image_is_shown_for_what_is_left_of_its_time() {
+    let mut p = Pacer::new();
+    let mut lead = AdaptiveLead::new(8 * MS);
+    p.push("a", 4, true);
+    assert_eq!(p.take(4), Take::New("a"));
+    p.push("b", 8, true);
+    assert_eq!(p.insert("in time", 6.into(), 7), Ok(()));
+    assert_eq!(p.take(5), Take::Repeat);
+    assert_eq!(p.take(6), Take::New("in time"));
+    assert_eq!(p.take(7), Take::Repeat, "it stays by itself");
+    assert_eq!(p.take(8), Take::New("b"));
+    lead.on_refresh(&mut p, 0);
+    assert_eq!((p.missed(), lead.lead_ns()), (0, 0));
+
+    p.push("c", 12, true);
+    assert_eq!(p.take(9), Take::Repeat);
+    assert_eq!(p.take(10), Take::Repeat);
+    assert_eq!(p.insert("late", 10.into(), 11), Ok(()));
+    // The ones after it need more time all the same.
+    lead.on_refresh(&mut p, 0);
+    assert_eq!((p.missed(), lead.lead_ns()), (1, STEP));
+    assert_eq!(p.take(11), Take::New("late"));
+    assert_eq!(p.take(12), Take::New("c"));
+
+    p.push("d", 16, true);
+    for slot in 13..=15 {
+        assert_eq!(p.take(slot), Take::Repeat);
+    }
+    assert!(p.insert("too late", 14.into(), 15).is_err());
+    assert_eq!(p.take(16), Take::New("d"));
+    assert_eq!((p.missed(), p.len()), (2, 0));
+}
+
+#[test]
+fn an_image_outlasts_a_refresh_that_nobody_takes() {
+    let mut p = Pacer::new();
+    p.push("a", 4, true);
+    assert_eq!(p.take(4), Take::New("a"));
+    p.push("b", 8, true);
+    p.insert("a refresh was skipped", 6.into(), 7).unwrap();
+    assert_eq!(p.take(5), Take::Repeat);
+    assert_eq!(p.take(7), Take::New("a refresh was skipped"));
+    assert_eq!(p.take(8), Take::New("b"));
+    p.push("c", 12, true);
+    p.insert("two were", 10.into(), 11).unwrap();
+    assert_eq!(p.take(12), Take::New("c"));
+    assert_eq!((p.missed(), p.len()), (0, 0));
+}
+
+/// On a display with 240 Hz every image has two refreshes, and a real frame takes the place of the last one if that is missing.
+#[test]
+fn an_image_that_comes_after_its_real_frame_is_not_shown() {
+    let mut p = Pacer::new();
+    p.push("a", 8, true);
+    assert_eq!(p.take(8), Take::New("a"));
+    p.push_early("b", 16, 14);
+    for slot in 9..=13 {
+        assert_eq!(p.take(slot), Take::Repeat);
+    }
+    assert_eq!(p.take(14), Take::New("b"), "it is nearer than a");
+    assert!(p.insert("3/4", 14.into(), 15).is_err());
+    assert_eq!(p.take(15), Take::Repeat);
+    assert_eq!(p.take(16), Take::Repeat);
 }
 
 #[test]
@@ -263,11 +334,11 @@ fn a_real_frame_takes_the_slots_nobody_fills() {
     assert_eq!(p.take(5), Take::Repeat);
     assert_eq!(p.take(6), Take::Repeat);
     assert_eq!(p.take(7), Take::New("b"));
-    assert!(p.insert("3/4", 7.into()).is_err());
+    assert!(p.insert("3/4", 7.into(), 7).is_err());
     assert_eq!(p.take(8), Take::Repeat);
 
     p.push_early("c", 12, 11);
-    assert_eq!(p.insert("3/4", 11.into()), Ok(()));
+    assert_eq!(p.insert("3/4", 11.into(), 11), Ok(()));
     assert_eq!(p.take(11), Take::New("3/4"));
     assert_eq!(p.take(12), Take::New("c"));
 }
@@ -277,7 +348,7 @@ fn inserting_keeps_the_queue_bounded() {
     let mut p = Pacer::new();
     for slot in 1..100u64 {
         p.push(slot * 2, slot * 2, true);
-        let generated = p.insert(slot * 2 - 1, Slot::from(slot * 2 - 1));
+        let generated = p.insert(slot * 2 - 1, Slot::from(slot * 2 - 1), slot * 2 - 1);
         assert!(generated.is_ok() || p.len() == 16);
         assert!(p.len() <= 16, "{}", p.len());
     }
@@ -412,6 +483,103 @@ fn one_disturbance_costs_delay_for_a_moment_only() {
     assert!((250_000..=1_000_000).contains(&raised), "{raised}");
     let after = lead_after(&mut lead, &mut now, 3, |_| 8_800_000);
     assert!(after <= before + 250_000, "{before} {after}");
+}
+
+/// In play the GPU goes to its lowest clock for a second or two, every 24 s or so, and nearly all images of that time need more.
+#[test]
+fn the_lead_follows_a_slow_moment_at_once_and_comes_back() {
+    let mut lead = AdaptiveLead::new(8_333_333);
+    let mut now = 1_000 * MS;
+    let before = lead_after(&mut lead, &mut now, 20, |_| 6_000_000);
+    assert!((before + 2_233_000).abs() <= 250_000, "{before}");
+    let mut p = Pacer::new();
+    p.push("a", 1, true);
+    assert_eq!(p.take(1), Take::New("a"));
+    // The images of a game with 30 fps. That each of a slow moment is late is no reason to be careful when it is over.
+    let mut images = |count: usize, took_ns: i64, late: bool| {
+        let mut most = 0;
+        for _ in 0..count {
+            if late {
+                p.miss(1.into());
+            }
+            lead.finished(took_ns);
+            let start = lead.lead_ns();
+            for _ in 0..4 {
+                now += 8_333_333;
+                lead.on_refresh(&mut p, now);
+            }
+            most = most.max((lead.lead_ns() - start).abs());
+        }
+        (lead.lead_ns(), most)
+    };
+    // Within a third of a second, in steps that move no frame by more than a refresh.
+    let (slow, step) = images(10, 15_000_000, true);
+    assert!((slow - 6_767_000).abs() <= 250_000, "{slow}");
+    assert!(step < 8_333_333, "{step}");
+    let (still, _) = images(40, 15_000_000, true);
+    assert!((still - 6_767_000).abs() <= 250_000, "{still}");
+    let (after, step) = images(20, 6_000_000, false);
+    assert!((after - before).abs() <= 250_000, "{before} {after}");
+    assert!(step < 8_333_333, "{step}");
+}
+
+/// The way back takes a second if it was a long one. That does not make more of the moment than it was: the real ones last for up to
+/// 2.3 s, which is 69 images of a game with 30 fps.
+#[test]
+fn after_a_slow_moment_the_delay_is_what_it_was_however_long_it_took() {
+    for count in [40, 60, 69, 80] {
+        let mut lead = AdaptiveLead::new(8_333_333);
+        lead.set_room(4);
+        let mut p = Pacer::<()>::new();
+        let mut now = 1_000 * MS;
+        let mut images = |count: usize, took_ns: i64| {
+            for _ in 0..count {
+                lead.finished(took_ns);
+                for _ in 0..4 {
+                    now += 8_333_333;
+                    lead.on_refresh(&mut p, now);
+                }
+            }
+            lead.lead_ns()
+        };
+        let before = images(300, 2_000_000);
+        assert!((before + 6_233_000).abs() <= 500_000, "{before}");
+        assert_eq!(images(count, 18_000_000), 8_333_333, "{count}");
+        for second in 1..=10 {
+            let after = images(30, 2_000_000);
+            let is_back = (after - before).abs() <= 500_000;
+            assert!(is_back, "{count}: {before} {after} after {second} s");
+        }
+    }
+}
+
+/// Apple's engine has four refreshes in the plan, and may need little more than two.
+#[test]
+fn the_lead_takes_away_what_the_plan_has_too_much() {
+    let mut lead = AdaptiveLead::new(8_333_333);
+    lead.set_room(4);
+    let mut now = 1_000 * MS;
+    // Three seconds of images that are ready 15 ms before they have to be. It is there within a second of that.
+    let after = lead_after(&mut lead, &mut now, 3, |_| -7_000_000);
+    assert!((after + 15_233_000).abs() <= 500_000, "{after}");
+    // Never more than what the plan has beyond one refresh.
+    let after = lead_after(&mut lead, &mut now, 12, |_| -30_000_000);
+    assert!((after + 3 * 8_333_333).abs() < 100, "{after}");
+    // Another plan has less.
+    lead.set_room(1);
+    assert_eq!(lead.lead_ns(), -8_333_333);
+}
+
+/// What goes on for longer than a moment is how it is now, and is forgotten as slowly as always.
+#[test]
+fn a_slow_moment_that_does_not_end_is_none() {
+    let mut lead = AdaptiveLead::new(8_333_333);
+    let mut now = 1_000 * MS;
+    lead_after(&mut lead, &mut now, 20, |_| 6_000_000);
+    let slow = lead_after(&mut lead, &mut now, 5, |_| 12_000_000);
+    assert!((slow - 3_767_000).abs() <= 250_000, "{slow}");
+    let after = lead_after(&mut lead, &mut now, 1, |_| 6_000_000);
+    assert!((after - slow).abs() <= 250_000, "{after}");
 }
 
 // Simulations

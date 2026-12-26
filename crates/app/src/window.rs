@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 use b30_core::settings::{FrameGenMode, OutputFps, Settings, Upscale};
 use b30_core::source_state::SourceState;
 use b30_media::{
-    Capture, Condition, Demo, DeviceInfo, FrameGenEngine, ModeTrial, Pipeline, SMOOTH_PIXELS,
-    Sound, SoundState, SoundStats, SoundStatus, Source, SourceStatus, guard,
+    Capture, CaptureMode, Condition, Demo, DeviceInfo, FrameGenEngine, Gpu, ModeTrial, MotionSpeed,
+    Pipeline, SMOOTH_PIXELS, Sound, SoundState, SoundStats, SoundStatus, Source, SourceStatus,
+    Upscaler, enlarges, guard,
 };
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
@@ -21,21 +22,26 @@ use objc2_foundation::{
 };
 use objc2_quartz_core::{CALayer, CAMetalLayer};
 
+use crate::bar::{Ask, Bar, Note, Remedy};
 use crate::controls::{self, COLUMN, Maker, Text, activate, label, set_text, stack, timer};
 use crate::feed::{Feed, Input, asked, restart, source_config};
+use crate::figures::Counter;
 use crate::fullscreen::{Closing, Next};
-use crate::glass_bar::{Ask, GlassBar, Note};
+use crate::look::Chip;
 use crate::menu_bar::{MenuBar, Wish};
+use crate::notes::{About, Lasting, Notes};
 use crate::on_main;
 use crate::presence::Presence;
 use crate::prompt::Prompt;
 use crate::rows::Command;
-use crate::screen::is_promotion_off;
+use crate::scene::Scene;
+use crate::screen::{is_promotion_off, is_slow};
 use crate::settings_panel::{SettingsPanel, Shared};
-use crate::statistics::{Halves, Statistics};
-use crate::store::{Model, Store};
+use crate::statistics::{Halves, Statistics, fits_beside_halves};
+use crate::store::{Model, OldSliders, Store};
 use crate::text::{
-    self, Facts, Question, Smooth, Told, display_limit, message, question, silence, trouble,
+    self, Changed, Facts, LastRate, Question, Smooth, display_limit, message, question, silence,
+    trouble,
 };
 
 #[cfg(feature = "measure")]
@@ -56,11 +62,15 @@ const LAST_FRAMES: f64 = 3.0;
 /// Shown at every `H`, so it has to be gone soon.
 const HIDING_NOTE: f64 = 3.0;
 const TROUBLE_NOTE: f64 = 4.0;
-/// So long after the first picture, when what else there is to say about that is gone, and for so long.
-const NEWS_AFTER: f64 = TROUBLE_NOTE + 0.5;
 const NEWS_NOTE: f64 = 10.0;
+/// Long enough to take the mouse and click.
+const OFFER_NOTE: f64 = 15.0;
 /// How often numbers are read while somebody can see them.
 const PULSE: f64 = 0.5;
+/// How often the signal is compared with the game where another one may suit it better, and for how long it has to before that is
+/// said: the menu of a console may be slower than its games.
+const SUITS: f64 = 10.0;
+const SUITS_FOR: Duration = Duration::from_secs(30);
 
 /// What a key can switch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,11 +81,27 @@ pub enum Switch {
     Output,
     /// To the next way to enlarge the picture, and off after the last.
     Upscale,
+    /// To more light above white, and off after the most.
+    Glow,
     Statistics,
 }
 
-/// Switches it. Returns why not, if the display cannot show it.
+/// Whether this Mac has what "AI" enlarges a picture with, whichever engine that is.
+fn has_ai(gpu: &Gpu) -> bool {
+    let best = Settings {
+        mode: FrameGenMode::Direct,
+        upscale: Upscale::Neural,
+        ..Settings::default()
+    };
+    let used = enlarges(&best, (1920, 1080), (3840, 2160), 30);
+    used.is_some_and(|(engine, _)| Upscaler::is_supported(gpu, engine))
+}
+
+/// Switches it. Returns why not, if the display cannot show it or nobody would see it now.
 fn switch(settings: &mut Settings, what: Switch, facts: &Facts) -> Option<String> {
+    if facts.testing.is_some() {
+        return Some(text::TESTING.to_owned());
+    }
     let display_hz = facts.display_hz;
     match what {
         Switch::Mode => {
@@ -85,7 +111,7 @@ fn switch(settings: &mut Settings, what: Switch, facts: &Facts) -> Option<String
             }
         }
         Switch::Output => {
-            if let Some(why) = display_limit(settings, facts) {
+            if let Some(why) = text::promotion_hint(facts) {
                 return Some(why.to_owned());
             }
             if display_hz < 120 {
@@ -97,6 +123,7 @@ fn switch(settings: &mut Settings, what: Switch, facts: &Facts) -> Option<String
             }
         }
         Switch::Upscale => settings.upscale = settings.upscale.next(),
+        Switch::Glow => settings.glow = settings.glow.next(),
         Switch::Statistics => settings.stats = !settings.stats,
     }
     None
@@ -121,20 +148,32 @@ pub struct Viewer {
     /// Instead of a picture: what is wrong.
     overlay: Retained<NSStackView>,
     label: Retained<NSTextField>,
-    button: Retained<NSButton>,
+    button: Retained<Chip>,
     _maker: Maker,
     // These cover the video, and are hidden whenever they are not in use, so that the display can take the video
     // straight from us.
-    bar: GlassBar,
+    bar: Bar,
     /// Only while something is asked.
     prompt: RefCell<Option<Prompt>>,
     statistics: Statistics,
-    /// Shown while the left half of the window is what the card sends, for the user to compare.
+    /// Only while they are compared.
     halves: Halves,
-    comparing: Cell<bool>,
+    counter: RefCell<Counter>,
+    last_rate: RefCell<LastRate>,
     /// Says for a moment what was switched or went wrong.
     note: Note,
     note_timer: RefCell<Option<Retained<NSTimer>>>,
+    /// What there is to say without being asked.
+    notes: RefCell<Notes>,
+    /// Whether one of these is shown now, and since when.
+    saying: Cell<Option<(About, Instant)>>,
+    /// Whether the note there says how to have the controls back.
+    tells_hidden: Cell<bool>,
+    /// Compares the signal with the game, see [`Viewer::look_at_signal`]. How long the mode of the card has been the worse one,
+    /// and the last one for which the better one was offered.
+    suits: RefCell<Option<Retained<NSTimer>>>,
+    worse: RefCell<Lasting<CaptureMode>>,
+    offered: Cell<Option<CaptureMode>>,
 
     menu: MenuBar,
     /// Only while it is open.
@@ -159,20 +198,14 @@ pub struct Viewer {
 
     condition: Cell<Condition>,
     trouble: Cell<Option<&'static str>>,
-    told: RefCell<Told>,
-    told_silence: RefCell<Told>,
-    told_damage: RefCell<Told>,
-    /// What this version changed by itself, until the user was told.
-    news: RefCell<Option<String>>,
-    /// Whether the user was told that the display is set to less than it can.
-    told_limit: Cell<bool>,
-    /// Whether the user was told that Smooth runs at another signal than the chosen one.
-    told_instead: Cell<bool>,
 
     used: Cell<Instant>,
     mouse: Cell<NSPoint>,
     /// Looks again when the controls may go.
     hide_timer: RefCell<Option<Retained<NSTimer>>>,
+    /// Asks the display for light above white while the setting wants it, and since when that is so.
+    light_timer: RefCell<Option<Retained<NSTimer>>>,
+    light_since: Cell<Option<Instant>>,
     /// Reads the numbers while they can be seen.
     pulse: RefCell<Option<Retained<NSTimer>>>,
     /// Lists of devices are being made.
@@ -229,6 +262,8 @@ impl Viewer {
             NSAutoresizingMaskOptions::ViewWidthSizable
                 | NSAutoresizingMaskOptions::ViewHeightSizable,
         );
+        // Until there is something to draw.
+        video.setHidden(true);
         content.addSubview(&video);
 
         let maker = Maker::new(mtm);
@@ -239,7 +274,6 @@ impl Viewer {
         let button = maker.button("Buka System Settings", "Buka izin kamera", || {
             open_privacy("Camera");
         });
-        button.setControlSize(NSControlSize::Large);
         let overlay = stack(mtm, COLUMN, 16.0, &[&text, &button]);
         overlay.setAlignment(NSLayoutAttribute::CenterX);
         content.addSubview(&overlay);
@@ -266,6 +300,7 @@ impl Viewer {
             most_pixels: SMOOTH_PIXELS,
             engine: FrameGenEngine::best(),
         };
+        facts.borrow_mut().no_ai = !has_ai(&gpu);
         let viewer = Rc::new_cyclic(|me: &Weak<Viewer>| {
             // What the controls call. They live as long as the window, which they must not keep.
             let on = |f: fn(&Rc<Viewer>)| {
@@ -277,17 +312,29 @@ impl Viewer {
                 }
             };
             let (settings, fullscreen) = (on(Viewer::open_settings), on(Viewer::toggle_fullscreen));
-            let bar = GlassBar::new(Maker::new(mtm), &model, move |ask| match ask {
+            let test = {
+                let me = me.clone();
+                move |speed| {
+                    if let Some(viewer) = me.upgrade() {
+                        viewer.test(speed);
+                    }
+                }
+            };
+            let bar = Bar::new(Maker::new(mtm), &model, move |ask| match ask {
                 Ask::Settings => settings(),
                 Ask::Fullscreen => fullscreen(),
+                Ask::Test(speed) => test(speed),
             });
             let (open, fullscreen) = (on(Viewer::open), on(Viewer::menu_fullscreen));
             let (hide, settings) = (on(Viewer::toggle_hidden), on(Viewer::open_settings));
+            let (test, compare) = (on(Viewer::toggle_test), on(Viewer::toggle_compare));
             let look = on(|viewer| viewer.read_numbers());
             let menu = MenuBar::new(mtm, &model, &facts, look, move |wish| match wish {
                 Wish::Open => open(),
                 Wish::Fullscreen => fullscreen(),
                 Wish::HideControls => hide(),
+                Wish::MotionTest => test(),
+                Wish::Compare => compare(),
                 Wish::Settings => settings(),
                 Wish::Quit => NSApplication::sharedApplication(mtm).terminate(None),
             });
@@ -305,9 +352,16 @@ impl Viewer {
                 prompt: RefCell::default(),
                 statistics: Statistics::default(),
                 halves: Halves::default(),
-                comparing: Cell::default(),
+                counter: RefCell::default(),
+                last_rate: RefCell::default(),
                 note: Note::default(),
                 note_timer: RefCell::default(),
+                notes: RefCell::default(),
+                saying: Cell::default(),
+                tells_hidden: Cell::default(),
+                suits: RefCell::default(),
+                worse: RefCell::default(),
+                offered: Cell::new(store.offered()),
                 menu,
                 panel: RefCell::default(),
                 panel_delegate: PanelDelegate::new(mtm, me.clone()),
@@ -322,15 +376,11 @@ impl Viewer {
                 sound: RefCell::default(),
                 condition: Cell::default(),
                 trouble: Cell::default(),
-                told: RefCell::default(),
-                told_silence: RefCell::default(),
-                told_damage: RefCell::default(),
-                news: RefCell::default(),
-                told_limit: Cell::default(),
-                told_instead: Cell::default(),
                 used: Cell::new(Instant::now()),
                 mouse: Cell::new(NSPoint::ZERO),
                 hide_timer: RefCell::default(),
+                light_timer: RefCell::default(),
+                light_since: Cell::default(),
                 pulse: RefCell::default(),
                 listing: Cell::default(),
                 closing: Cell::default(),
@@ -443,9 +493,12 @@ impl Viewer {
             facts.sound = SoundState::Off;
             facts.sound_stats = SoundStats::default();
             facts.stats = Default::default();
+            facts.last_rate = Default::default();
         }
         // This lets go of all frames, and the generator ends when it has had none for a while.
         self.show(SourceStatus::default());
+        self.test(None);
+        self.compare(false);
     }
 
     /// Everything goes. `closed` hears when the devices are free.
@@ -511,37 +564,6 @@ impl Viewer {
         }
     }
 
-    /// Two halves: on the left what the card sends, on the right what this app makes of it.
-    fn toggle_compare(self: &Rc<Self>) {
-        let on = !self.comparing.get();
-        self.comparing.set(on);
-        self.pipeline.compare(on);
-        if on {
-            self.say(
-                "Banding: kiri asli dari card, kanan hasil Bye30FPS. Tekan B untuk kembali.",
-                6.0,
-            );
-        } else {
-            self.halves.hide();
-            self.say("Banding mati", 1.5);
-        }
-        self.present();
-        self.pulse_now();
-    }
-
-    fn name_halves(&self, settings: &Settings) {
-        let facts = self.facts.borrow();
-        let (out, made) = (facts.stats.out_fps, facts.stats.made_fps);
-        let richer = match settings.upscale {
-            Upscale::Off => "",
-            Upscale::Cepat | Upscale::Neural => " + AI",
-        };
-        let right = format!("BYE30FPS{richer}   {:.0} fps", out);
-        let left = format!("ASLI   {:.0} fps", (out - made).max(0.0));
-        drop(facts);
-        self.halves.show([left, right], &self.content);
-    }
-
     fn toggle_hidden(self: &Rc<Self>) {
         let hidden = {
             let mut facts = self.facts.borrow_mut();
@@ -550,11 +572,17 @@ impl Viewer {
         };
         self.use_controls();
         if hidden {
-            self.quiet_note();
             self.say(
                 "Kontrol disembunyikan. Tekan H untuk memunculkannya lagi.",
                 HIDING_NOTE,
             );
+            self.tells_hidden.set(true);
+        } else {
+            // They are back, so that is not so any more.
+            if self.tells_hidden.get() {
+                self.quiet_note();
+            }
+            self.say_next();
         }
         self.tell();
     }
@@ -647,7 +675,131 @@ impl Viewer {
         match command {
             Command::SearchModes => self.search_modes(),
             Command::MicrophoneSettings => open_privacy("Microphone"),
+            Command::MotionTest => self.toggle_test(),
+            Command::OldSliders => self.bring_back_sliders(),
+            Command::BetterSignal => self.take_better_signal(),
         }
+    }
+
+    /// What was offered is taken, wherever that was clicked. The picture is away until the card has changed its mode.
+    fn take_better_signal(self: &Rc<Self>) {
+        self.quiet_note();
+        self.by_key.set(true);
+        self.model.change(|s| s.choose_signal(text::BETTER.1));
+        self.by_key.set(false);
+    }
+
+    /// The panel of macOS with the icon and the version. Above the video too, where that stays above all other windows.
+    pub fn open_about(&self) {
+        let app = NSApplication::sharedApplication(self.window.mtm());
+        app.orderFrontStandardAboutPanel(None);
+        if let Some(about) = app.keyWindow().filter(|about| *about != self.window) {
+            about.setLevel(self.window.level());
+        }
+    }
+
+    /// Remembers how fast the game runs, and offers the signal that suits it better, once for each mode of the card, and when
+    /// that has been so for a while.
+    fn look_at_signal(self: &Rc<Self>) {
+        self.read_stats();
+        let settings = self.model.get();
+        let mode = self.facts.borrow().status.mode;
+        let may = text::may_offer(&settings, mode.as_ref(), self.offered.get().as_ref());
+        let why = text::signal_offer(&settings, &self.facts.borrow()).filter(|_| may);
+        let mode = mode.filter(|_| why.is_some());
+        if self.worse.borrow_mut().see(mode, Instant::now()) >= SUITS_FOR {
+            self.have_to_say(About::Signal, why.as_deref());
+            self.say_next();
+        }
+    }
+
+    /// Whoever likes them better has them again, for good.
+    fn bring_back_sliders(self: &Rc<Self>) {
+        let Some(old) = self.facts.borrow_mut().old_sliders.take() else {
+            return;
+        };
+        self.store.forget_old_sliders();
+        self.have_to_say(About::News, None);
+        self.model.change(|s| old.bring_back(s));
+        self.tell();
+    }
+
+    /// Opens the test picture "Tes gerak", with the window if that is closed, or leaves it.
+    fn toggle_test(self: &Rc<Self>) {
+        let speed = match self.facts.borrow().testing {
+            Some(_) => None,
+            None => Some(MotionSpeed::default()),
+        };
+        if speed.is_some() {
+            // In front and with the keyboard, for `Esc`.
+            self.open();
+        }
+        self.test(speed);
+    }
+
+    /// Shows the test picture at this speed in place of the game or of a message, or what is behind it again.
+    fn test(self: &Rc<Self>, speed: Option<MotionSpeed>) {
+        let before = std::mem::replace(&mut self.facts.borrow_mut().testing, speed);
+        if before == speed {
+            return;
+        }
+        if before.is_some() == speed.is_some() {
+            self.pipeline.test_motion(speed);
+            self.use_controls();
+            return self.tell();
+        }
+        if speed.is_some() {
+            // Whoever opens it has to see how to leave it. And what was said was about the game.
+            self.facts.borrow_mut().hidden = false;
+            self.quiet_note();
+            self.pipeline.rest(false);
+        } else {
+            // The images counted meanwhile were not those of the game.
+            self.counter.take();
+            self.window.makeFirstResponder(Some(&self.content));
+        }
+        self.pipeline.test_motion(speed);
+        self.used.set(Instant::now());
+        self.follow_scene();
+        self.look_for_trouble();
+        self.say_next();
+        self.tell();
+    }
+
+    /// Puts the picture as the card sends it beside what this app makes of it, or ends that.
+    fn toggle_compare(self: &Rc<Self>) {
+        let on = !self.facts.borrow().comparing;
+        let scene = self.scene();
+        let why_not = if scene.testing {
+            Some(text::TESTING)
+        } else if on && !scene.live {
+            Some(text::NOTHING_TO_COMPARE)
+        } else {
+            None
+        };
+        if let Some(why_not) = why_not {
+            return self.say(why_not, TROUBLE_NOTE);
+        }
+        self.compare(on);
+        if on {
+            self.say(text::COMPARING, WHY_NOTE);
+        } else {
+            self.say(text::COMPARED, NOTE);
+        }
+    }
+
+    fn compare(self: &Rc<Self>, on: bool) {
+        if std::mem::replace(&mut self.facts.borrow_mut().comparing, on) == on {
+            return;
+        }
+        self.pipeline.compare(on);
+        self.present();
+        self.pulse_now();
+    }
+
+    /// Whether the two halves are there, so that they need names.
+    fn has_halves(&self) -> bool {
+        self.facts.borrow().comparing && self.scene().plays()
     }
 
     /// Measures the modes of the card again, as if it had never been there.
@@ -655,7 +807,12 @@ impl Viewer {
         if !self.is_open() {
             return;
         }
-        self.model.change(|s| s.capture_mode.clear());
+        // A mode that was chosen by hand is never measured, unless Smooth leaves it to Direct.
+        self.model.change(|s| {
+            if text::search_forgets(s, &self.facts.borrow()) {
+                s.capture_mode.clear();
+            }
+        });
         let device = self.facts.borrow().status.device.clone();
         let config = source_config(&self.model.get(), |wanted| {
             let mut tested = self.store.tested(wanted);
@@ -702,12 +859,14 @@ impl Viewer {
     fn apply(self: &Rc<Self>, settings: &Settings) {
         let before = self.applied.replace(settings.clone());
         self.pipeline.apply(settings);
+        self.facts.borrow_mut().responds = self.pipeline.responds();
         if self.bar.is_shown() {
             self.used.set(Instant::now());
         }
         if let Some(sound) = &*self.sound.borrow() {
             sound.apply(settings);
         }
+        self.follow_light();
         if restart(&before, settings) && self.is_open() {
             let config = source_config(settings, |wanted| self.store.tested(wanted));
             self.feed.configure(config);
@@ -727,8 +886,17 @@ impl Viewer {
         let by_key = self.by_key.get();
         let notice = changed.and_then(|c| c.notice(settings, &self.facts.borrow(), by_key));
         if let Some((text, says_why)) = notice {
+            let told = match changed {
+                Some(Changed::Output) => Some(About::Display),
+                Some(Changed::Preset(_) | Changed::Mode | Changed::Signal) => Some(About::Smooth),
+                _ => None,
+            };
+            if let Some(about) = told.filter(|_| says_why) {
+                self.notes.borrow_mut().is_told(about, Instant::now());
+            }
             self.say(&text, if says_why { WHY_NOTE } else { NOTE });
         }
+        self.say_next();
     }
 
     fn apply_level(&self, settings: &Settings) {
@@ -756,24 +924,18 @@ impl Viewer {
         if self.panel.borrow().is_some() && status.device != self.facts.borrow().status.device {
             self.list_devices();
         }
-        let why = text::damage(status.damage);
-        let new = self.told_damage.borrow_mut().change(why, Instant::now());
+        self.have_to_say(About::Damage, text::damage(status.damage));
         self.show(status);
-        if let Some(text) = new {
-            self.warn(text);
-        }
+        self.say_next();
     }
 
     fn sound_changed(self: &Rc<Self>, epoch: u64, state: SoundState) {
         if epoch != self.epoch.get() {
             return;
         }
-        let why = silence(&state);
+        self.have_to_say(About::Silence, silence(&self.model.get(), &state));
         self.facts.borrow_mut().sound = state;
-        let new = self.told_silence.borrow_mut().change(why, Instant::now());
-        if let Some(text) = new {
-            self.warn(text);
-        }
+        self.say_next();
         self.present();
         self.tell();
     }
@@ -783,54 +945,97 @@ impl Viewer {
         controls::count_work();
         self.condition.set(now);
         self.look_for_trouble();
+        self.say_next();
     }
 
-    /// Tells about trouble once, and in the title for as long as it lasts.
-    fn look_for_trouble(self: &Rc<Self>) {
-        let live = self.has_picture();
-        let now = trouble(&self.model.get(), &self.condition.get()).filter(|_| live);
+    /// Looks for what the user has to know. Trouble is in the title too, for as long as it lasts.
+    fn look_for_trouble(&self) {
+        let plays = self.scene().plays();
+        let settings = self.model.get();
+        let now = trouble(&settings, &self.condition.get()).filter(|_| plays);
         if self.trouble.replace(now) != now {
             let title = now.map_or("Bye30FPS".to_owned(), |text| format!("Bye30FPS: {text}"));
             self.window.setTitle(&NSString::from_str(&title));
         }
-        let limit = display_limit(&self.model.get(), &self.facts.borrow());
-        // Once, for as long as it is so.
-        if live || limit.is_none() {
-            let told = self.told_limit.replace(limit.is_some());
-            if let Some(text) = limit.filter(|_| !told) {
-                self.warn(text);
-            }
-        }
-        // The same for what Smooth runs at instead of what was chosen.
-        let instead = text::instead(&self.model.get(), &self.facts.borrow());
-        if live || instead.is_none() {
-            let told = self.told_instead.replace(instead.is_some());
-            if let Some(text) = instead.filter(|_| !told) {
-                self.warn(&text);
-            }
-        }
-        let new = self.told.borrow_mut().change(now, Instant::now());
-        if let Some(text) = new {
-            self.warn(text);
+        let facts = self.facts.borrow();
+        self.have_to_say(About::Trouble, now);
+        self.have_to_say(About::Silence, silence(&settings, &facts.sound));
+        self.have_to_say(About::Display, display_limit(&settings, &facts));
+        self.have_to_say(About::Smooth, text::instead(&settings, &facts).as_deref());
+        // It is found by looking for a while. That it is over is known at once.
+        if text::signal_offer(&settings, &facts).is_none() {
+            self.have_to_say(About::Signal, None);
         }
     }
 
-    /// Says something that nobody asked for, so not when the controls were put away. The title and the panel have it
-    /// all the same.
-    fn warn(self: &Rc<Self>, text: &str) {
-        if !self.facts.borrow().hidden {
-            self.say(text, TROUBLE_NOTE);
+    /// What is so now about something that the user has to know, see [`Viewer::say_next`].
+    fn have_to_say(&self, about: About, what: Option<&str>) {
+        let what = what.map(str::to_owned);
+        self.notes.borrow_mut().set(about, what, Instant::now());
+    }
+
+    /// Says what nobody asked for, after the note that is there now, and not while the controls are put away. The title and
+    /// the panel have it all the same.
+    fn say_next(self: &Rc<Self>) {
+        if self.note.is_shown() || self.facts.borrow().hidden || !self.is_open() {
+            return;
+        }
+        let now = Instant::now();
+        let (plays, on_screen) = (self.scene().plays(), self.is_on_screen());
+        let next = self.notes.borrow_mut().next(plays, on_screen, now);
+        let Some((about, text)) = next else {
+            return;
+        };
+        self.saying.set(Some((about, now)));
+        let seconds = match about {
+            About::News => NEWS_NOTE,
+            About::Signal => OFFER_NOTE,
+            About::Display | About::Smooth => WHY_NOTE,
+            About::Trouble | About::Damage | About::Silence => TROUBLE_NOTE,
+        };
+        let command = (about == About::Signal).then_some((text::BETTER.0, Command::BetterSignal));
+        self.show_note(&text, seconds, command);
+        if about == About::Signal {
+            let mode = self.facts.borrow().status.mode;
+            self.offered.set(mode);
+            if let Some(mode) = mode.filter(|_| self.model.remembers()) {
+                self.store.save_offered(&mode);
+            }
+            self.present();
         }
     }
 
-    /// Shows a note over the video for some seconds.
+    /// Answers something that the user did, so at once.
     fn say(self: &Rc<Self>, text: &str, seconds: f64) {
-        self.note.show(text, &self.content);
+        if let Some((about, since)) = self.saying.take() {
+            self.notes.borrow_mut().is_cut_short(about, since.elapsed());
+        }
+        self.show_note(text, seconds, None);
+    }
+
+    /// Shows a note over the video for some seconds, maybe with a button that does something about it.
+    fn show_note(
+        self: &Rc<Self>,
+        text: &str,
+        seconds: f64,
+        command: Option<(&'static str, Command)>,
+    ) {
+        let remedy = command.map(|(title, command)| -> Remedy {
+            let viewer = Rc::downgrade(self);
+            let act = move || {
+                if let Some(viewer) = viewer.upgrade() {
+                    viewer.command(command);
+                }
+            };
+            (title, Box::new(act))
+        });
+        self.tells_hidden.set(false);
+        self.note.show(text, remedy, &self.content);
         controls::announce(&self.window, text);
         let viewer = Rc::downgrade(self);
         let timer = timer(seconds, false, move || {
             if let Some(viewer) = viewer.upgrade() {
-                viewer.quiet_note();
+                viewer.note_is_over();
             }
         });
         if let Some(before) = self.note_timer.replace(Some(timer)) {
@@ -838,7 +1043,18 @@ impl Viewer {
         }
     }
 
+    /// It had all of its time.
+    fn note_is_over(self: &Rc<Self>) {
+        if let Some((About::News, _)) = self.saying.get() {
+            self.store.veil_is_told();
+        }
+        self.quiet_note();
+        self.say_next();
+    }
+
     fn quiet_note(&self) {
+        self.saying.take();
+        self.tells_hidden.set(false);
         self.note.hide();
         if let Some(timer) = self.note_timer.take() {
             timer.invalidate();
@@ -866,6 +1082,15 @@ impl Viewer {
         self.facts.borrow().status.state == SourceState::Live
     }
 
+    fn scene(&self) -> Scene {
+        let facts = self.facts.borrow();
+        Scene {
+            live: facts.status.state == SourceState::Live,
+            testing: facts.testing.is_some(),
+            asked: self.is_open() && question(&facts).is_some(),
+        }
+    }
+
     /// Follows the source: the video when it has a picture, else what is wrong.
     fn show(self: &Rc<Self>, status: SourceStatus) {
         let had = self.has_picture();
@@ -875,70 +1100,92 @@ impl Viewer {
             set_text(&self.label, &message.text);
             self.button.setHidden(!message.settings_button);
         }
-        // The last picture would stay behind the message otherwise.
-        self.video.setHidden(message.is_some());
         if had && message.is_some() {
             self.condition.set(Condition::default());
             self.look_for_trouble();
-            let pipeline = self.pipeline.clone();
-            timer(LAST_FRAMES, false, move || pipeline.still_resting());
         } else if !had && message.is_none() {
             // Time to see what there is.
             self.used.set(Instant::now());
         }
-        // The images get their size back before one is drawn, and lose it when none is any more.
-        if message.is_none() {
-            self.pipeline.rest(false);
-        }
-        self.update();
-        if message.is_some() {
-            self.pipeline.rest(true);
-        } else if !had {
+        self.follow_scene();
+        if !had && message.is_none() {
             self.look_for_trouble();
-            self.tell_news();
+            self.say_next();
         }
         self.tell();
     }
 
-    /// Something to say once there is a picture, see [`Store::lift_veil`].
-    pub fn has_news(&self, news: Option<String>) {
-        *self.news.borrow_mut() = news;
-    }
-
-    fn tell_news(self: &Rc<Self>) {
-        if self.news.borrow().is_none() {
-            return;
+    /// Shows the video while something is drawn, and lets go of its images else.
+    fn follow_scene(self: &Rc<Self>) {
+        let draws = self.scene().draws();
+        // The last picture would stay behind the message otherwise.
+        if self.video.isHidden() == draws {
+            self.video.setHidden(!draws);
+            if !draws {
+                let pipeline = self.pipeline.clone();
+                timer(LAST_FRAMES, false, move || pipeline.still_resting());
+            }
         }
-        let viewer = Rc::downgrade(self);
-        timer(NEWS_AFTER, false, move || {
-            let Some(viewer) = viewer.upgrade() else {
-                return;
-            };
-            // Else with the next picture, or after the next start.
-            if !viewer.has_picture() || viewer.facts.borrow().hidden {
-                return;
-            }
-            if let Some(news) = viewer.news.take() {
-                viewer.say(&news, NEWS_NOTE);
-                viewer.store.veil_is_told();
-            }
-        });
+        // The images get their size back before one is drawn, and lose it when none is any more.
+        if draws {
+            self.pipeline.rest(false);
+        }
+        self.update();
+        if !draws {
+            self.pipeline.rest(true);
+        }
     }
 
-    /// Takes over the refresh rate of the display with the window.
+    /// Something to say once there is a picture, and what can be had again, see [`Store::lift_veil`].
+    pub fn has_news(&self, news: Option<String>, old_sliders: Option<OldSliders>) {
+        self.have_to_say(About::News, news.as_deref());
+        self.facts.borrow_mut().old_sliders = old_sliders;
+    }
+
+    /// Takes over what the display with the window is like.
     pub fn follow_screen(self: &Rc<Self>) {
-        let hz = self.window.screen().map(|s| s.maximumFramesPerSecond());
-        if let Some(hz) = hz
-            .and_then(|hz| u32::try_from(hz).ok())
+        let Some(screen) = self.window.screen() else {
+            return;
+        };
+        let Some(hz) = u32::try_from(screen.maximumFramesPerSecond())
+            .ok()
             .filter(|hz| *hz > 0)
+        else {
+            return;
+        };
+        let slow = is_slow(&screen);
+        self.pipeline.set_display_hz(hz);
+        self.pipeline.set_slow_panel(slow);
         {
             let mut facts = self.facts.borrow_mut();
-            facts.display_hz = hz;
-            facts.promotion_off = self.window.screen().is_some_and(|s| is_promotion_off(&s));
-            drop(facts);
-            self.pipeline.set_display_hz(hz);
-            self.look_for_trouble();
-            self.tell();
+            (facts.display_hz, facts.slow_panel) = (hz, slow);
+            facts.promotion_off = is_promotion_off(&screen);
+            facts.responds = self.pipeline.responds();
+        }
+        self.look_for_trouble();
+        self.say_next();
+        self.tell();
+    }
+
+    /// Takes over how much light above white the display has. That goes by its brightness, and macOS makes room for it only
+    /// where something asks, so while the setting is on this comes back by itself.
+    pub fn follow_light(self: &Rc<Self>) {
+        use crate::light;
+
+        let screen = self.window.screen();
+        let mut room = screen.map_or_else(Default::default, |screen| light::headroom(&screen));
+        let asks = self.pipeline.set_headroom(room);
+        let since = asks.then(|| self.light_since.get().unwrap_or_else(Instant::now));
+        self.light_since.set(since);
+        if since.is_none_or(|since| since.elapsed() < light::COMES) {
+            room.now = room.most;
+        }
+        self.facts.borrow_mut().headroom = room;
+        let mut timer = self.light_timer.borrow_mut();
+        if asks && self.is_on_screen() {
+            timer.get_or_insert_with(|| self.timer(light::ASK, true, Viewer::follow_light));
+        } else if let Some(timer) = timer.take() {
+            timer.invalidate();
         }
     }
 
@@ -965,7 +1212,7 @@ impl Viewer {
 
     /// Nothing is drawn unless there is a picture and somebody can see it.
     fn update(self: &Rc<Self>) {
-        let visible = self.is_on_screen() && self.has_picture();
+        let visible = self.is_on_screen() && self.scene().draws();
         self.pipeline.set_visible(visible);
 
         let process = NSProcessInfo::processInfo();
@@ -981,18 +1228,20 @@ impl Viewer {
             unsafe { process.endActivity(&activity) };
         }
         drop(awake);
+        self.follow_light();
         self.present();
     }
 
     /// Shows and hides what lies over the video, and stops the timers that nobody needs.
     fn present(self: &Rc<Self>) {
         let settings = self.model.get();
-        let (picture, hidden, asked) = {
+        let scene = self.scene();
+        let picture = scene.draws();
+        let (hidden, asked) = {
             let facts = self.facts.borrow();
-            let asked = question(&facts).filter(|_| self.is_open());
-            (self.has_picture(), facts.hidden, asked)
+            (facts.hidden, question(&facts).filter(|_| scene.asks()))
         };
-        self.overlay.setHidden(picture || asked.is_some());
+        self.overlay.setHidden(!scene.tells());
         self.ask(asked);
 
         let presence = Presence {
@@ -1028,6 +1277,11 @@ impl Viewer {
             self.pulse_now();
         }
 
+        let halves = self.has_halves();
+        if !halves {
+            self.halves.hide();
+        }
+
         let on_screen = self.is_on_screen();
         let mut hide = self.hide_timer.borrow_mut();
         if let Some(timer) = hide.take() {
@@ -1037,14 +1291,29 @@ impl Viewer {
             *hide = Some(self.timer(again.as_secs_f64(), false, |viewer| viewer.present()));
         }
         drop(hide);
-        let numbers = picture && on_screen && (show || statistics || self.comparing.get());
-        let mut pulse = self.pulse.borrow_mut();
-        if !(numbers || self.panel.borrow().is_some()) {
-            if let Some(timer) = pulse.take() {
+        let numbers = picture && on_screen && (show || statistics || halves);
+        let numbers = numbers || self.panel.borrow().is_some();
+        self.keep(&self.pulse, numbers, PULSE, |viewer| viewer.pulse_now());
+        // Also for whoever opens the panel after pausing the game: what it ran at is only to be seen before that.
+        let looks = scene.plays() && on_screen;
+        self.keep(&self.suits, looks, SUITS, |viewer| viewer.look_at_signal());
+    }
+
+    /// Has a timer run for as long as it is needed.
+    fn keep(
+        self: &Rc<Self>,
+        timer: &RefCell<Option<Retained<NSTimer>>>,
+        needed: bool,
+        seconds: f64,
+        f: fn(&Rc<Viewer>),
+    ) {
+        let mut timer = timer.borrow_mut();
+        if !needed {
+            if let Some(timer) = timer.take() {
                 timer.invalidate();
             }
-        } else if pulse.is_none() {
-            *pulse = Some(self.timer(PULSE, true, |viewer| viewer.pulse_now()));
+        } else if timer.is_none() {
+            *timer = Some(self.timer(seconds, true, f));
         }
     }
 
@@ -1064,18 +1333,42 @@ impl Viewer {
 
     fn measure_room(&self) {
         let pixels = self.video.convertSizeToBacking(self.video.bounds().size);
-        self.facts.borrow_mut().room = (pixels.width as u32, pixels.height as u32);
+        let cramped = self.has_halves() && !fits_beside_halves(self.content.frame().size.width);
+        let mut facts = self.facts.borrow_mut();
+        facts.room = (pixels.width as u32, pixels.height as u32);
+        facts.cramped = cramped;
     }
 
     /// Brings the facts up to date that change all the time.
     fn read_numbers(&self) {
         self.measure_room();
-        if self.is_open() {
+        {
             let mut facts = self.facts.borrow_mut();
-            facts.stats = self.pipeline.stats();
-            facts.before_app_ms = self.pipeline.before_app_ms().filter(|_| !facts.demo);
-            facts.sound_stats = self.sound_stats().unwrap_or_default();
+            facts.responds = self.pipeline.responds();
+            facts.levels = self.pipeline.levels();
         }
+        // Those of the test picture say nothing about the game, whose last ones stay.
+        if self.is_open() && self.facts.borrow().testing.is_none() {
+            self.read_stats();
+            let mut facts = self.facts.borrow_mut();
+            facts.ai_ms = text::ai_now_ms(&facts.stats).or(facts.ai_ms);
+            facts.sound_stats = self.sound_stats().unwrap_or_default();
+            let before_app_ms = self.pipeline.before_app_ms().filter(|_| !facts.demo);
+            let (totals, now) = (self.pipeline.totals(), Instant::now());
+            let mut counter = self.counter.borrow_mut();
+            if let Some(figures) = counter.look(&facts.stats, before_app_ms, totals, now) {
+                (facts.figures, facts.before_app_ms) = (figures, before_app_ms);
+            }
+        }
+    }
+
+    /// What the pipeline counts, and what that says about the game.
+    fn read_stats(&self) {
+        let settings = self.model.get();
+        let mut facts = self.facts.borrow_mut();
+        facts.stats = self.pipeline.stats();
+        let last_rate = self.last_rate.borrow_mut().see(&settings, &facts);
+        facts.last_rate = last_rate;
     }
 
     /// Reads the numbers and shows them.
@@ -1083,19 +1376,22 @@ impl Viewer {
         self.read_numbers();
         let settings = self.model.get();
         if self.wants_statistics(&settings) {
-            let totals = self.pipeline.totals();
             self.statistics
-                .show(&self.facts.borrow(), &settings, totals, &self.content);
+                .show(&self.facts.borrow(), &settings, &self.content);
+        } else {
+            self.statistics.hide();
         }
-        if self.comparing.get() && self.has_picture() {
-            self.name_halves(&settings);
+        if self.has_halves() {
+            let texts = text::halves(&self.facts.borrow());
+            self.halves.show(texts, &self.content);
         }
         self.tell();
     }
 
     /// `H` is for the controls. The statistics have a switch of their own.
     fn wants_statistics(&self, settings: &Settings) -> bool {
-        settings.stats && self.has_picture() && self.prompt.borrow().is_none()
+        let room = !self.has_halves() || fits_beside_halves(self.content.frame().size.width);
+        settings.stats && room && self.scene().plays() && self.prompt.borrow().is_none()
     }
 
     /// Shows the facts wherever somebody can see them, except for the statistics.
@@ -1318,10 +1614,20 @@ impl ContentView {
             Some("f") => Viewer::toggle_fullscreen,
             Some("g") => |viewer| viewer.switch(Switch::Mode),
             Some("t") => |viewer| viewer.switch(Switch::Output),
+            Some("c") => |viewer| viewer.switch(Switch::Glow),
             Some("u") => |viewer| viewer.switch(Switch::Upscale),
             Some("i") => |viewer| viewer.switch(Switch::Statistics),
             Some("b") => Viewer::toggle_compare,
             Some("h") => Viewer::toggle_hidden,
+            Some("\u{1b}") => {
+                // Else macOS leaves fullscreen with it.
+                let mut testing = false;
+                self.with_viewer(|viewer| testing = viewer.facts.borrow().testing.is_some());
+                if !testing {
+                    return false;
+                }
+                |viewer| viewer.test(None)
+            }
             // Tab, forwards and backwards, goes to the controls, so they have to be there.
             Some("\t" | "\u{19}") => {
                 self.with_viewer(Viewer::use_controls);
@@ -1361,12 +1667,18 @@ define_class!(
 
         #[unsafe(method(windowDidChangeOcclusionState:))]
         fn occlusion_changed(&self, _: &NSNotification) {
-            self.with_viewer(Viewer::update);
+            self.with_viewer(|viewer| {
+                viewer.update();
+                viewer.say_next();
+            });
         }
 
         #[unsafe(method(windowDidChangeScreen:))]
         fn screen_changed(&self, _: &NSNotification) {
-            self.with_viewer(Viewer::follow_screen);
+            self.with_viewer(|viewer| {
+                viewer.follow_screen();
+                viewer.follow_light();
+            });
         }
 
         #[unsafe(method(windowWillEnterFullScreen:))]
@@ -1476,7 +1788,7 @@ impl PanelDelegate {
 #[cfg(test)]
 mod tests {
     use b30_core::cadence::ContentRate;
-    use b30_core::settings::{Preset, Signal, Upscale};
+    use b30_core::settings::{Preset, Signal};
 
     use super::*;
 
@@ -1492,12 +1804,30 @@ mod tests {
     }
 
     #[test]
+    fn a_key_goes_through_the_light_above_white() {
+        let facts = |most| Facts {
+            headroom: b30_media::Headroom { now: most, most },
+            ..Facts::default()
+        };
+        let mut s = Settings::default();
+        for want in ["Cahaya HDR: Lembut", "Cahaya HDR: Kuat", "Cahaya HDR: Mati"] {
+            assert_eq!(press(&mut s, Switch::Glow, &facts(5.0)), want);
+        }
+        let why = press(&mut s, Switch::Glow, &facts(1.0));
+        assert!(why.starts_with("Cahaya HDR: Lembut. Layar ini"), "{why}");
+    }
+
+    #[test]
     fn keys_switch_and_say_so() {
         let at = |display_hz| Facts {
             display_hz,
             ..Facts::default()
         };
-        let mut s = Settings::default();
+        let mut s = Settings {
+            signal_smooth: Signal::Auto,
+            ..Settings::default()
+        };
+        let before = s.clone();
         assert_eq!(press(&mut s, Switch::Mode, &at(120)), "Direct");
         assert_eq!(s.mode, FrameGenMode::Direct);
         assert_eq!(press(&mut s, Switch::Mode, &at(60)), "Smooth");
@@ -1508,11 +1838,11 @@ mod tests {
         assert_eq!((hidden.as_str(), s.stats), ("Statistik hilang", false));
         let shown = press(&mut s, Switch::Statistics, &at(120));
         assert_eq!(shown, "Statistik tampil");
-        assert_eq!(s, Settings::default());
-        s.mode = FrameGenMode::Direct;
+        assert_eq!(s, before);
+        (s.mode, s.upscale) = (FrameGenMode::Direct, Upscale::Off);
         for (now, says) in [
             (Upscale::Cepat, "Upscale: Cepat"),
-            (Upscale::Neural, "Upscale: AI (Neural)"),
+            (Upscale::Neural, "Upscale: AI"),
             (Upscale::Off, "Upscale: Mati"),
         ] {
             assert_eq!(press(&mut s, Switch::Upscale, &at(120)), says);
@@ -1521,10 +1851,9 @@ mod tests {
         // Nothing is claimed that does not run.
         s.mode = FrameGenMode::Smooth;
         let on = press(&mut s, Switch::Upscale, &at(120));
-        assert_eq!(
-            on,
-            "Upscale: Cepat. Belum jalan di Smooth, hanya di Direct."
-        );
+        let why = text::upscale_idle(&s, &at(120));
+        let why = why.map_or(String::new(), |why| format!(". {why}"));
+        assert_eq!(on, format!("Upscale: Cepat{why}"));
         (s.mode, s.upscale) = (FrameGenMode::Direct, Upscale::Off);
         let mut large = Facts {
             room: (3600, 2338),
@@ -1534,7 +1863,7 @@ mod tests {
         large.status.frame_size = Some((3840, 2160));
         assert_eq!(
             press(&mut s, Switch::Upscale, &large),
-            "Upscale: Cepat. Tidak dipakai: gambar sudah sebesar layar."
+            "Upscale: Cepat. Tidak dipakai: gambar sudah sebesar layar. Baru jalan di sinyal lebih kecil, misalnya 1080p 60."
         );
         // Nor that Smooth runs at what was chosen, when it does not.
         s.upscale = Upscale::Off;
@@ -1545,7 +1874,7 @@ mod tests {
             (s.mode, s.signal_smooth),
             (FrameGenMode::Smooth, Signal::Qhd60)
         );
-        s.signal_smooth = Signal::Fhd60;
+        s.signal_smooth = Signal::Auto;
         // Or that there will be more images on the screen.
         let mut game = at(120);
         game.smooth.engine = FrameGenEngine::Apple;
@@ -1560,7 +1889,35 @@ mod tests {
         // A display that cannot show it changes nothing.
         let text = press(&mut s, Switch::Output, &at(60));
         assert_eq!(text, "Layar ini hanya 60 Hz");
-        assert_eq!(s, Settings::default());
+        // One that is only set to less says how to have more, whichever output is chosen.
+        let less = Facts {
+            promotion_off: true,
+            ..at(60)
+        };
+        for output in [OutputFps::F60, OutputFps::F120] {
+            s.output = output;
+            assert!(press(&mut s, Switch::Output, &less).contains("ProMotion"));
+            assert_eq!(s.output, output);
+        }
+        let without = Settings {
+            upscale: Upscale::Off,
+            ..before
+        };
+        assert_eq!(s, without);
+        // Nor does any key while something else than the game is shown, as nobody would see what it did.
+        let testing = Facts {
+            testing: Some(MotionSpeed::Sedang),
+            ..at(120)
+        };
+        for what in [
+            Switch::Mode,
+            Switch::Output,
+            Switch::Upscale,
+            Switch::Statistics,
+        ] {
+            let said = press(&mut s, what, &testing);
+            assert!(said.contains("Esc untuk kembali"), "{said}");
+        }
     }
 
     #[test]
@@ -1572,7 +1929,10 @@ mod tests {
         facts.smooth.engine = FrameGenEngine::Apple;
         facts.stats.content = ContentRate::F60;
         let direct = Settings {
+            chosen: Preset::Fighting,
             mode: FrameGenMode::Direct,
+            upscale: Upscale::Off,
+            signal_smooth: Signal::Auto,
             ..Settings::default()
         };
         let click = |change: &dyn Fn(&mut Settings), facts: &Facts| {
@@ -1585,26 +1945,32 @@ mod tests {
             })
         };
         let some = |text: &str| Some(text.to_owned());
-        let plain = "Game sudah 60 fps, jadi tampil apa adanya tanpa tambahan delay.";
+        let plain = "Game sudah 60 fps, jadi tampil apa adanya. Pilih Direct supaya gambarnya 4K.";
         let smooth = |s: &mut Settings| s.mode = FrameGenMode::Smooth;
         assert_eq!(click(&smooth, &facts), some(&format!("Smooth. {plain}")));
         let gta = |s: &mut Settings| s.apply_preset(Preset::OpenWorld);
-        let named = format!("GTA VI & open world. {plain}");
-        assert_eq!(click(&gta, &facts), some(&named));
+        // It asks for 4K, which Smooth can do here.
+        let with_4k = |content| {
+            let mut facts = facts.clone();
+            facts.smooth.most_pixels = SMOOTH_PIXELS;
+            facts.stats.content = content;
+            facts
+        };
+        let named =
+            "GTA VI & open world. Game sudah 60 fps, jadi tampil apa adanya tanpa tambahan delay.";
+        assert_eq!(click(&gta, &with_4k(ContentRate::F60)), some(named));
+        assert_eq!(click(&gta, &with_4k(ContentRate::F30)), None);
         let upscale = |s: &mut Settings| {
             s.upscale = Upscale::Neural;
             s.aspect = b30_core::settings::Aspect::Pixel;
         };
         assert_eq!(
             click(&upscale, &facts),
-            some(
-                "Upscale: AI (Neural). Tidak dipakai di Pixel asli. Pilih Fit atau Fill di Aspek."
-            )
+            some("Upscale: AI. Tidak dipakai di Pixel asli. Pilih Fit atau Fill di Aspek.")
         );
         // What it does can be seen.
         facts.stats.content = ContentRate::F30;
         assert_eq!(click(&smooth, &facts), None);
-        assert_eq!(click(&gta, &facts), None);
         assert_eq!(click(&|s| s.upscale = Upscale::Neural, &facts), None);
         assert_eq!(click(&|s| s.stats = false, &facts), None);
         assert_eq!(click(&|s| s.volume = 7, &facts), None);

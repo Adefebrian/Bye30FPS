@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 
 use b30_core::settings::{Aspect, ColorRange, Settings};
-use b30_media::{Frame, Gpu, Levels, Look, Renderer};
+use b30_media::{Frame, Gpu, Levels, Look, Push, Renderer, Strength};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
@@ -19,21 +19,35 @@ struct Picture {
 }
 
 impl Picture {
-    fn rgb(&self, x: usize, y: usize) -> [u8; 3] {
+    /// In steps of the screen, from 0 to 1023.
+    fn steps(&self, x: usize, y: usize) -> [u32; 3] {
         let at = (y * self.w + x) * 4;
-        assert_eq!(self.bytes[at + 3], 255, "not opaque");
-        [self.bytes[at + 2], self.bytes[at + 1], self.bytes[at]]
+        let pixel = u32::from_le_bytes(*self.bytes[at..].first_chunk().unwrap());
+        assert_eq!(pixel >> 30, 3, "not opaque");
+        [20, 10, 0].map(|bit| pixel >> bit & 1023)
+    }
+
+    /// In steps of 8 bits.
+    fn rgb(&self, x: usize, y: usize) -> [u8; 3] {
+        let nearest = |step: u32| (f64::from(step) * 255.0 / 1023.0).round() as u8;
+        self.steps(x, y).map(nearest)
     }
 }
 
 fn target(gpu: &Gpu, w: usize, h: usize) -> Retained<ProtocolObject<dyn MTLTexture>> {
+    target_of(gpu, Renderer::TARGET, w, h)
+}
+
+fn target_of(
+    gpu: &Gpu,
+    format: MTLPixelFormat,
+    w: usize,
+    h: usize,
+) -> Retained<ProtocolObject<dyn MTLTexture>> {
     // SAFETY: a valid size.
     let descriptor = unsafe {
         MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-            Renderer::TARGET,
-            w,
-            h,
-            false,
+            format, w, h, false,
         )
     };
     descriptor.setStorageMode(MTLStorageMode::Shared);
@@ -41,17 +55,57 @@ fn target(gpu: &Gpu, w: usize, h: usize) -> Retained<ProtocolObject<dyn MTLTextu
     gpu.device().newTextureWithDescriptor(&descriptor).unwrap()
 }
 
-fn draw(gpu: &Gpu, frame: &Frame, (w, h): (usize, usize), look: &Look) -> Picture {
-    let target = target(gpu, w, h);
+fn draw(gpu: &Gpu, frame: &Frame, size: (usize, usize), look: &Look) -> Picture {
+    draw_pushed(gpu, frame, size, look, None)
+}
+
+fn draw_pushed(
+    gpu: &Gpu,
+    frame: &Frame,
+    (w, h): (usize, usize),
+    look: &Look,
+    push: Option<Push>,
+) -> Picture {
+    let bytes = draw_into(gpu, frame, &target(gpu, w, h), look, push);
+    Picture { w, bytes }
+}
+
+fn draw_into(
+    gpu: &Gpu,
+    frame: &Frame,
+    target: &ProtocolObject<dyn MTLTexture>,
+    look: &Look,
+    push: Option<Push>,
+) -> Vec<u8> {
+    draw_two_into(gpu, (None, frame), target, look, push)
+}
+
+/// With a frame on the left half, to compare.
+fn draw_two_into(
+    gpu: &Gpu,
+    (before, frame): (Option<&Frame>, &Frame),
+    target: &ProtocolObject<dyn MTLTexture>,
+    look: &Look,
+    push: Option<Push>,
+) -> Vec<u8> {
+    let (w, h, format) = (target.width(), target.height(), target.pixelFormat());
+    let renderer = if format == MTLPixelFormat::BGRA8Unorm {
+        Renderer::with_target(gpu, format)
+    } else {
+        Renderer::new(gpu)
+    };
+    let (renderer, push) = (renderer.unwrap(), push.as_ref());
     let commands = gpu.command_buffer().unwrap();
-    Renderer::new(gpu)
-        .unwrap()
-        .draw(&commands, frame, &target, look)
-        .unwrap();
-    gpu.commit(&commands, frame.clone());
+    let drawn = match before {
+        Some(before) => renderer.draw_beside(&commands, before, frame, target, look, push),
+        None => renderer.draw_pushed(&commands, frame, target, look, push),
+    };
+    drawn.unwrap();
+    gpu.commit(&commands, (before.cloned(), frame.clone()));
     commands.waitUntilCompleted();
     assert_eq!(gpu.failure_count(), 0, "{:?}", gpu.last_failure());
-    let mut bytes = vec![0; w * h * 4];
+    let pixel = if format == Renderer::BRIGHT { 8 } else { 4 };
+    let mut bytes = vec![0; w * h * pixel];
     let region = MTLRegion {
         origin: MTLOrigin { x: 0, y: 0, z: 0 },
         size: MTLSize {
@@ -64,12 +118,12 @@ fn draw(gpu: &Gpu, frame: &Frame, (w, h): (usize, usize), look: &Look) -> Pictur
     unsafe {
         target.getBytes_bytesPerRow_fromRegion_mipmapLevel(
             NonNull::new(bytes.as_mut_ptr().cast::<c_void>()).unwrap(),
-            w * 4,
+            w * pixel,
             region,
             0,
         );
     }
-    Picture { w, bytes }
+    bytes
 }
 
 /// A frame of one colour per half: left and right.
@@ -171,7 +225,8 @@ fn squeezed_levels_are_shown_like_right_ones() {
 }
 
 /// A sky has large places of one level. Stretched, a level falls between two steps of the screen, and the picture must
-/// have both in the right shares, always at the same pixels.
+/// have both in the right shares, always at the same pixels. It must be as rough everywhere, or the places that fall on a
+/// step are seen as smooth stripes.
 #[test]
 fn a_fixed_pattern_makes_up_for_missing_steps() {
     let gpu = Gpu::new().unwrap();
@@ -179,20 +234,103 @@ fn a_fixed_pattern_makes_up_for_missing_steps() {
         let flat = [level, 128, 128];
         let frame = halves(64, 64, flat, flat).with_levels(Levels::Squeezed);
         let picture = draw(&gpu, &frame, (256, 256), &look());
-        let want = (f64::from(level) - 30.0) * 255.0 / 188.0;
-        let greens = || (0..256 * 256).map(|i| f64::from(picture.rgb(i % 256, i / 256)[1]));
-        let mean = greens().sum::<f64>() / (256.0 * 256.0);
-        assert!((mean - want).abs() < 0.05, "{level}: {mean} for {want}");
-        assert!(greens().all(|v| (v - want).abs() < 1.01), "{level}");
+        let want = (f64::from(level) - 30.0) * 1023.0 / 188.0;
+        let off = || (0..256 * 256).map(|i| f64::from(picture.steps(i % 256, i / 256)[1]) - want);
+        let mean = off().sum::<f64>() / (256.0 * 256.0);
+        assert!(mean.abs() < 0.05, "{level}: {mean} from {want}");
+        assert!(off().all(|v| v.abs() < 1.51), "{level}");
+        let rough = (off().map(|v| v * v).sum::<f64>() / (256.0 * 256.0)).sqrt();
+        if (2.0..1021.0).contains(&want) {
+            assert!((rough - 0.5).abs() < 0.03, "{level}: {rough}");
+        }
         let again = draw(&gpu, &frame, (256, 256), &look());
         assert_eq!(picture.bytes, again.bytes, "{level} moves");
     }
     // Black stays black, and white white.
-    for (level, want) in [(16, 0), (25, 0), (30, 0), (218, 255), (235, 255)] {
+    for (level, want) in [(16, 0), (25, 0), (30, 0), (218, 1023), (235, 1023)] {
         let frame = halves(64, 64, [level, 128, 128], [level, 128, 128]);
         let frame = frame.with_levels(Levels::Squeezed);
         let picture = draw(&gpu, &frame, (256, 256), &look());
-        assert!((0..256 * 256).all(|i| picture.rgb(i % 256, i / 256) == [want; 3]));
+        assert!((0..256 * 256).all(|i| picture.steps(i % 256, i / 256) == [want; 3]));
+    }
+}
+
+/// A night sky and a bright one, each a slow ramp, with the picture settings that somebody plays with: against the same in 16
+/// bits, which has no steps to speak of.
+#[test]
+fn the_ramps_of_a_sky_are_finer_than_with_8_bits() {
+    const SIZE: (usize, usize) = (1920, 540);
+    let gpu = Gpu::new().unwrap();
+    let look = Look {
+        saturation: 39,
+        brightness: 7,
+        contrast: 5,
+        gamma: 6,
+        ..look()
+    };
+    for (name, from) in [("dark", 30), ("bright", 190)] {
+        // Each level of the signal on 40 pixels of the 960.
+        let mut bytes: Vec<u8> = (0..960 * 270)
+            .map(|i| from + (i % 960 / 40) as u8)
+            .collect();
+        bytes.resize(960 * 270 * 3 / 2, 128);
+        let frame = Frame::from_nv12(960, 270, &bytes, 0, 0).unwrap();
+        let frame = frame.with_levels(Levels::Squeezed);
+        let drawn = |format| {
+            let target = target_of(&gpu, format, SIZE.0, SIZE.1);
+            draw_into(&gpu, &frame, &target, &look, None)
+        };
+        let truth: Vec<f64> = drawn(Renderer::BRIGHT)
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|pixel| half([pixel[2], pixel[3]]))
+            .collect();
+        let eight: Vec<f64> = drawn(MTLPixelFormat::BGRA8Unorm)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|pixel| f64::from(pixel[1]) / 255.0)
+            .collect();
+        let ten = Picture {
+            w: SIZE.0,
+            bytes: drawn(Renderer::TARGET),
+        };
+        let ten: Vec<f64> = (0..SIZE.0 * SIZE.1)
+            .map(|i| f64::from(ten.steps(i % SIZE.0, i / SIZE.0)[1]) / 1023.0)
+            .collect();
+        // Of single pixels, and of places of 8x8 as the eye sees them from afar. In steps of 8 bits.
+        let off = |got: &[f64]| {
+            let pixels: f64 = got.iter().zip(&truth).map(|(g, t)| (g - t).powi(2)).sum();
+            let mut places = 0.0;
+            for y in (0..SIZE.1 / 8 * 8).step_by(8) {
+                for x in (0..SIZE.0).step_by(8) {
+                    let inside = (0..64).map(|i| (y + i / 8) * SIZE.0 + x + i % 8);
+                    let sum: f64 = inside.map(|at| got[at] - truth[at]).sum();
+                    places += (sum / 64.0).powi(2);
+                }
+            }
+            let places = places / (SIZE.0 * (SIZE.1 / 8 * 8) / 64) as f64;
+            [pixels / got.len() as f64, places].map(|v| v.sqrt() * 255.0)
+        };
+        let (eight, ten) = (off(&eight), off(&ten));
+        println!(
+            "{name} ramp, off by in steps of 8 bits: pixels {:.3} with 8 bits and {:.3} with 10, places of 8x8 {:.4} and {:.4}",
+            eight[0], ten[0], eight[1], ten[1]
+        );
+        assert!(
+            ten[0] < eight[0] / 2.0 && ten[1] < 0.03,
+            "{eight:?}, {ten:?}"
+        );
+    }
+}
+
+fn half(bytes: [u8; 2]) -> f64 {
+    let bits = u16::from_le_bytes(bytes);
+    let (exponent, mantissa) = (i32::from(bits >> 10 & 31), f64::from(bits & 1023));
+    match exponent {
+        0 => mantissa * 2.0_f64.powi(-24),
+        _ => (1.0 + mantissa / 1024.0) * 2.0_f64.powi(exponent - 15),
     }
 }
 
@@ -508,4 +646,295 @@ fn scaled(
                 .collect::<Vec<_>>()
         })
         .collect()
+}
+
+/// Noise over ramps, in all colours.
+fn busy(w: u32, h: u32, seed: u32) -> Frame {
+    let noise = |i: u32| (i.wrapping_add(seed).wrapping_mul(2_654_435_761) >> 27) as u8;
+    let luma = (0..w * h).map(|i| (16 + (i % w) * 200 / w) as u8 + noise(i) / 2);
+    let chroma = (0..w * h / 2).map(|i| (60 + (i / w) * 120 / (h / 2)) as u8 + noise(i));
+    Frame::from_nv12(w, h, &luma.chain(chroma).collect::<Vec<_>>(), 0, 0).unwrap()
+}
+
+const FRAME_NS: u64 = 16_666_667;
+
+fn push<'a>(old: &'a Frame, new: &'a Frame, held_ns: u64) -> Option<Push<'a>> {
+    Some(Push {
+        old,
+        new,
+        strength: Strength::KUAT,
+        held_ns,
+    })
+}
+
+#[test]
+fn a_picture_that_stands_still_is_the_same_with_a_push() {
+    let gpu = Gpu::new().unwrap();
+    let (now, again) = (busy(192, 108, 1), busy(192, 108, 1));
+    let set = Look {
+        gamma: 30,
+        contrast: 10,
+        saturation: 20,
+        ..look()
+    };
+    for look in [look(), set] {
+        // As it is, larger, smaller, and with bars at the sides.
+        for size in [(192, 108), (300, 169), (150, 84), (300, 108)] {
+            let plain = draw(&gpu, &now, size, &look);
+            let pushed = draw_pushed(&gpu, &now, size, &look, push(&again, &now, FRAME_NS));
+            assert!(plain.bytes == pushed.bytes, "{size:?}");
+        }
+    }
+}
+
+#[test]
+fn noise_of_the_compression_is_not_pushed() {
+    let gpu = Gpu::new().unwrap();
+    // Five steps of the video are six on the screen.
+    let old = halves(64, 64, [100, 128, 128], [200, 128, 128]);
+    let new = halves(64, 64, [105, 128, 128], [195, 128, 128]);
+    let plain = draw(&gpu, &new, (64, 64), &look());
+    let pushed = draw_pushed(&gpu, &new, (64, 64), &look(), push(&old, &new, FRAME_NS));
+    assert!(plain.bytes == pushed.bytes);
+}
+
+#[test]
+fn a_change_goes_as_much_further_as_it_should() {
+    let gpu = Gpu::new().unwrap();
+    let grey = |y: u8| (f64::from(y) - 16.0) / 219.0 * 255.0;
+    // Gain and most of `Strength::KUAT`.
+    for (held_ns, gain) in [(8_333_333, 0.8), (FRAME_NS, 0.3), (40_000_000, 0.3)] {
+        for (from, to) in [
+            (60, 100),
+            (100, 60),
+            (40, 200),
+            (200, 40),
+            (16, 100),
+            (180, 235),
+        ] {
+            let old = halves(64, 64, [from, 128, 128], [90, 128, 128]);
+            let new = halves(64, 64, [to, 128, 128], [90, 128, 128]);
+            let picture = draw_pushed(&gpu, &new, (64, 64), &look(), push(&old, &new, held_ns));
+            let most = 40.0_f64.min(0.35 * grey(to));
+            let by = (gain * (grey(to) - grey(from))).clamp(-40.0, most);
+            let want = (grey(to) + by).clamp(0.0, 255.0);
+            for got in picture.rgb(8, 32) {
+                let off = (f64::from(got) - want).abs();
+                assert!(off < 1.6, "{from} to {to}, {held_ns} ns: {got} for {want}");
+            }
+            assert_near(picture.rgb(56, 32), [grey(90).round() as u8; 3], 1);
+        }
+    }
+}
+
+/// The gamma has a shader of its own, which is as good as the other where the gamma is as good as none, and which pushes
+/// by the difference that is seen, so by the one after the gamma.
+#[test]
+fn a_push_follows_the_gamma() {
+    let gpu = Gpu::new().unwrap();
+    // Small changes, and large ones from and to black and white, where the curve is steepest and flattest.
+    let changes = [
+        [(60, 100), (200, 160)],
+        [(16, 235), (235, 16)],
+        [(16, 100), (100, 16)],
+        [(20, 200), (200, 20)],
+        [(235, 70), (70, 235)],
+    ];
+    let at =
+        |frame: &Frame, look: &Look, x| f64::from(draw(&gpu, frame, (64, 64), look).rgb(x, 32)[0]);
+    for [(a, b), (c, d)] in changes {
+        let grey = |left, right| halves(64, 64, [left, 128, 128], [right, 128, 128]);
+        let (old, new) = (grey(a, c), grey(b, d));
+        for gamma in [1, -60, 6, 60] {
+            let look = Look { gamma, ..look() };
+            let pushed = draw_pushed(&gpu, &new, (64, 64), &look, push(&old, &new, FRAME_NS));
+            for x in [8, 56] {
+                let (was, is) = (at(&old, &look, x), at(&new, &look, x));
+                assert!((is - was).abs() > 18.0, "less does not count in full");
+                let by = (0.3 * (is - was)).clamp(-40.0, 40.0_f64.min(0.35 * is));
+                let (want, got) = ((is + by).clamp(0.0, 255.0), pushed.rgb(x, 32)[0]);
+                let off = (f64::from(got) - want).abs();
+                assert!(off < 2.0, "gamma {gamma}, {was} to {is}: {got} for {want}");
+            }
+        }
+    }
+}
+
+/// What it costs for a window that fills the display of a MacBook Pro, with a picture in which all moves.
+#[test]
+fn a_push_costs_little_time() {
+    let gpu = Gpu::new().unwrap();
+    let renderer = Renderer::new(&gpu).unwrap();
+    let (old, new) = (busy(3840, 2160, 1), busy(3840, 2160, 99));
+    let target = target(&gpu, 3600, 2025);
+    for (gamma, share) in [(0, 1.25), (30, 1.5)] {
+        let look = Look { gamma, ..look() };
+        let mut times = [Vec::new(), Vec::new()];
+        for i in 0..120 {
+            let push = push(&old, &new, FRAME_NS).filter(|_| i % 2 == 1);
+            let commands = gpu.command_buffer().unwrap();
+            renderer
+                .draw_pushed(&commands, &new, &target, &look, push.as_ref())
+                .unwrap();
+            gpu.commit(&commands, new.clone());
+            commands.waitUntilCompleted();
+            times[i % 2].push((commands.GPUEndTime() - commands.GPUStartTime()) * 1e3);
+        }
+        let [plain, pushed] = times.map(|mut times| {
+            times.sort_by(f64::total_cmp);
+            times[times.len() / 2]
+        });
+        println!(
+            "window pass at 3600x2025, gamma {gamma}: {plain:.3} ms, with a push {pushed:.3} ms"
+        );
+        // 0.2 ms is the aim. With a gamma it is missed on recorded frames: 0.25 ms while the GPU has much to do and 0.32 while
+        // it has not. The clock changes both times, so the share says more than their difference.
+        assert!(pushed - plain < 0.5, "{plain} and {pushed} ms");
+        assert!(pushed < plain * share, "{plain} and {pushed} ms");
+    }
+}
+
+/// To compare: on the right is what is drawn without that, pixel for pixel but for the rounding of the last of 1024 steps, and on
+/// the left the frame as the card sent it, whatever is on the right. Both have the same place.
+#[test]
+fn two_halves_show_the_same_place() {
+    const WINDOW: (usize, usize) = (1200, 675);
+    const HALF: usize = WINDOW.0 / 2;
+    const QUARTER: usize = WINDOW.0 / 4;
+    let gpu = Gpu::new().unwrap();
+    let grey: Vec<u8> = (0..640 * 360)
+        .map(|i| 40 + ((i * 7919 + i / 640 * 104_729) % 97) as u8)
+        .chain([128; 640 * 180])
+        .collect();
+    let before = Frame::from_nv12(640, 360, &grey, 0, 0).unwrap();
+    // What AI made for this window, and another frame of the card.
+    let (larger, other) = (busy(1200, 674, 1), busy(640, 360, 99));
+    let set = Look {
+        saturation: 39,
+        brightness: 7,
+        contrast: 5,
+        gamma: 6,
+        sharpness: 100,
+        ..look()
+    };
+    let two = |frame: &Frame, look: &Look, push: Option<Push>| {
+        let target = target(&gpu, WINDOW.0, WINDOW.1);
+        let bytes = draw_two_into(&gpu, (Some(&before), frame), &target, look, push);
+        Picture { w: WINDOW.0, bytes }
+    };
+    let places = || (0..WINDOW.1).flat_map(|y| (0..HALF - 2).map(move |x| (x, y)));
+    for (frame, look) in [(&larger, set), (&other, set), (&other, look())] {
+        for push in [None, push(&before, &other, FRAME_NS)] {
+            let alone = draw_pushed(&gpu, frame, WINDOW, &look, push);
+            let halves = two(frame, &look, push);
+            let mut others = 0;
+            for (x, y) in places() {
+                let (right, usual) = (HALF + 2 + x, QUARTER + 2 + x);
+                for (got, want) in halves.steps(right, y).iter().zip(alone.steps(usual, y)) {
+                    let off = got.abs_diff(want);
+                    assert!(off <= 1, "right half at {x}, {y}: {got} for {want}");
+                    others += off;
+                }
+                // As macOS would enlarge it, with the right levels.
+                let at = |v: usize, size: usize, of: usize| {
+                    let at = (v as f64 + 0.5) * of as f64 / size as f64 - 0.5;
+                    let at = at.clamp(0.0, (of - 1) as f64);
+                    let first = (at as usize).min(of - 2);
+                    (first, at - first as f64)
+                };
+                let (i, across) = at(QUARTER + x, WINDOW.0, 640);
+                let (j, down) = at(y, WINDOW.1, 360);
+                let pixel = |i: usize, j: usize| f64::from(grey[j * 640 + i]);
+                let row = |j| pixel(i, j) * (1.0 - across) + pixel(i + 1, j) * across;
+                let luma = row(j) * (1.0 - down) + row(j + 1) * down;
+                let want = (luma - 16.0) / 219.0 * 1023.0;
+                for got in halves.steps(x, y) {
+                    let off = (f64::from(got) - want).abs();
+                    assert!(off < 4.0, "left half at {x}, {y}: {got} for {want}");
+                }
+            }
+            let share = f64::from(others) / (places().count() * 3) as f64;
+            println!("rounded in another way on the right half: {share:.4}");
+            assert!(share < 0.05);
+            // The line is seen on any picture.
+            for y in [0, 300, 674] {
+                for (x, lit) in [
+                    (HALF - 2, false),
+                    (HALF - 1, true),
+                    (HALF, true),
+                    (HALF + 1, false),
+                ] {
+                    let step = if lit { 818 } else { 0 };
+                    assert_eq!(halves.steps(x, y), [step; 3], "line at {x}, {y}");
+                }
+            }
+        }
+    }
+}
+
+/// A picture that was enlarged for this window has even sides, so it is a row too low or too high. It is not scaled by that.
+#[test]
+fn a_picture_made_for_the_window_is_drawn_pixel_for_pixel() {
+    const WINDOW: (usize, usize) = (300, 169);
+    let gpu = Gpu::new().unwrap();
+    let luma = |x: usize, y: usize| ((x * 37 + y * 91) % 256) as u8;
+    for h in [168, 170] {
+        let mut bytes: Vec<u8> = (0..300 * h).map(|i| luma(i % 300, i / 300)).collect();
+        bytes.resize(300 * h * 3 / 2, 128);
+        let frame = Frame::from_nv12(300, h as u32, &bytes, 0, 0).unwrap();
+        for aspect in [Aspect::Fit, Aspect::Fill] {
+            let look = Look {
+                aspect,
+                range: ColorRange::Full,
+                sharpness: 100,
+                ..look()
+            };
+            let picture = draw(&gpu, &frame, WINDOW, &look);
+            // A row that is too many is left out at the top.
+            let first = h.saturating_sub(WINDOW.1);
+            for y in 0..WINDOW.1.min(h) {
+                for x in 0..WINDOW.0 {
+                    let want = luma(x, y + first);
+                    assert_near(picture.rgb(x, y), [want; 3], 0);
+                }
+            }
+        }
+    }
+}
+
+/// What it costs for a window that fills the display of a MacBook Pro: a picture that AI made for it needs no filter, and two
+/// halves are not more work than the picture that costs most.
+#[test]
+fn a_picture_made_for_the_window_costs_less() {
+    let gpu = Gpu::new().unwrap();
+    let renderer = Renderer::new(&gpu).unwrap();
+    let (card, made, large) = (
+        busy(1920, 1080, 1),
+        busy(3600, 2024, 1),
+        busy(3840, 2160, 1),
+    );
+    let target = target(&gpu, 3600, 2025);
+    let mut times: [Vec<f64>; 4] = Default::default();
+    for i in 0..160 {
+        let commands = gpu.command_buffer().unwrap();
+        let drawn = match i % 4 {
+            0 => renderer.draw(&commands, &made, &target, &look()),
+            1 => renderer.draw(&commands, &large, &target, &look()),
+            2 => renderer.draw_beside(&commands, &card, &made, &target, &look(), None),
+            _ => renderer.draw_beside(&commands, &card, &large, &target, &look(), None),
+        };
+        drawn.unwrap();
+        gpu.commit(&commands, (card.clone(), made.clone(), large.clone()));
+        commands.waitUntilCompleted();
+        times[i % 4].push((commands.GPUEndTime() - commands.GPUStartTime()) * 1e3);
+    }
+    let [made, large, beside, beside_large] = times.map(|mut times| {
+        times.sort_by(f64::total_cmp);
+        let at = |share: usize| times[times.len() * share / 100];
+        (at(50), at(95))
+    });
+    println!("window pass at 3600x2025, ms (p50, p95): made for it {made:.3?}, 4K {large:.3?}");
+    println!("two halves: {beside:.3?}, with 4K {beside_large:.3?}");
+    assert!(made.0 < large.0, "{made:?} and {large:?}");
+    assert!(beside.0 < large.0 * 1.1 && beside_large.0 < large.0 * 1.1);
 }

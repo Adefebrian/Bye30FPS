@@ -92,7 +92,8 @@ fn run(inbox: &Receiver<Order>, clean_up: &dyn Fn()) {
 
 /// What the card is asked for: the mode that was chosen by hand, and the signal to try first without one. Smooth is there to
 /// generate, so what it cannot do that with, at up to so many pixels, is left to Direct, and the largest signal with which it
-/// can takes its place. The choice itself stays as it is, for the day it works.
+/// can takes its place. The choice itself stays as it is, for the day it works. Nobody gets 2K without asking for it: at 60
+/// frames per second cards were seen that lose one of them every second there, and none at 4K or 1080p.
 pub fn asked(settings: &Settings, most_pixels: u64) -> (Option<CaptureMode>, Signal) {
     let by_hand = CaptureMode::from_text(&settings.capture_mode);
     let chosen = settings.signal_now();
@@ -100,9 +101,7 @@ pub fn asked(settings: &Settings, most_pixels: u64) -> (Option<CaptureMode>, Sig
         let size = signal.wanted().map(|(w, h, _)| (w, h));
         size.is_some_and(|size| generates(size, most_pixels))
     };
-    let largest = [Signal::Uhd60, Signal::Qhd60, Signal::Fhd60]
-        .into_iter()
-        .find(works);
+    let largest = [Signal::Uhd60, Signal::Fhd60].into_iter().find(works);
     match largest {
         Some(largest) if settings.mode == FrameGenMode::Smooth => (
             by_hand.filter(|mode| generates((mode.width, mode.height), most_pixels)),
@@ -215,7 +214,17 @@ mod tests {
 
     #[test]
     fn only_what_the_source_goes_by_restarts_it() {
-        let base = Settings::default();
+        // As the app comes both ask for the same, so that whoever goes from one to the other keeps the picture.
+        let fresh = Settings::default();
+        let direct = Settings {
+            mode: FrameGenMode::Direct,
+            ..fresh.clone()
+        };
+        assert!(!restart(&fresh, &direct));
+        let base = Settings {
+            signal_smooth: Signal::Fhd60,
+            ..fresh
+        };
         let with = |change: fn(&mut Settings)| {
             let mut s = base.clone();
             change(&mut s);
@@ -262,16 +271,22 @@ mod tests {
         };
         use FrameGenMode::{Direct, Smooth};
         for (chosen, at_hd, at_qhd) in [
-            (Signal::Uhd60, Signal::Fhd60, Signal::Qhd60),
+            (Signal::Uhd60, Signal::Fhd60, Signal::Fhd60),
             (Signal::Qhd120, Signal::Fhd60, Signal::Qhd120),
             (Signal::Qhd60, Signal::Fhd60, Signal::Qhd60),
             (Signal::Fhd120, Signal::Fhd120, Signal::Fhd120),
             (Signal::Fhd60, Signal::Fhd60, Signal::Fhd60),
             // It would take a mode that is too large where there is one.
-            (Signal::Auto, Signal::Fhd60, Signal::Qhd60),
+            (Signal::Auto, Signal::Fhd60, Signal::Fhd60),
         ] {
             assert_eq!(runs(Smooth, chosen, "", HD), (None, at_hd));
             assert_eq!(runs(Smooth, chosen, "", QHD), (None, at_qhd));
+            let at_4k = if chosen == Signal::Auto {
+                Signal::Uhd60
+            } else {
+                chosen
+            };
+            assert_eq!(runs(Smooth, chosen, "", 3840 * 2160), (None, at_4k));
             // Without images there is no reason for another one, and Direct goes by the choice.
             assert_eq!(runs(Smooth, chosen, "", 0), (None, chosen));
             assert_eq!(runs(Direct, chosen, "", HD), (None, chosen));

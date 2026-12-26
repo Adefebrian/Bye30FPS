@@ -1,16 +1,21 @@
-//! `b30-bench modes`, `capture`, `probe`, `watch` and `change`: what a capture card offers and delivers.
+//! `b30-bench modes`, `capture`, `probe` and `watch`: what a capture card offers and delivers.
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use b30_core::cadence::{Cadence, Change, ContentRate};
 use b30_media::{
     CameraAccess, Capture, CaptureMode, ChangeMeter, DeviceInfo, DeviceKind, Frame, FrameSample,
-    FrameSink, MediaError, ProbeMeter, ProbeResult, Source, SourceConfig, SyntheticScene,
-    camera_access, choose_probed, is_steady, now_ns, probe_candidates, probe_mode, rank_modes,
+    FrameSink, MediaError, ProbeMeter, ProbeResult, Source, SourceConfig, camera_access,
+    choose_probed, is_steady, now_ns, probe_candidates, probe_mode, rank_modes,
     request_camera_access, run_main_loop,
 };
+use objc2_core_foundation::CFRetained;
+use objc2_core_video::CVPixelBuffer;
+
+use crate::change::{kind_of_memory, time_to_read, usual};
+use crate::memory::{Memory, Reactions};
 
 pub struct Options {
     seconds: u64,
@@ -18,6 +23,7 @@ pub struct Options {
     modes: Vec<String>,
     hz: Option<u32>,
     raw: bool,
+    reactions: bool,
 }
 
 impl Options {
@@ -29,6 +35,7 @@ impl Options {
             modes: Vec::new(),
             hz: None,
             raw: false,
+            reactions: true,
         };
         let mut args = args.iter();
         while let Some(&name) = args.next() {
@@ -54,6 +61,13 @@ impl Options {
                         _ => return Err(wrong()),
                     }
                 }
+                "--reactions" => {
+                    options.reactions = match value {
+                        "yes" => true,
+                        "no" => false,
+                        _ => return Err(wrong()),
+                    }
+                }
                 _ => return Err(format!("unknown option {name}")),
             }
         }
@@ -72,12 +86,32 @@ impl Options {
     }
 
     fn modes(&self, device: &DeviceInfo) -> Result<Vec<CaptureMode>, MediaError> {
-        let find = |text: &String| {
-            let found = device.modes.iter().find(|m| m.to_string() == *text);
-            let missing = || format!("{} has no mode {text}, see `modes`", device.name);
-            found.copied().ok_or_else(|| MediaError::Capture(missing()))
-        };
+        let find = |text: &String| find_mode(&device.modes, text).map_err(MediaError::Capture);
         self.modes.iter().map(find).collect()
+    }
+}
+
+/// Like `2560x1440@60/420v/compressed`. A card may list the same size, rate and format twice, because macOS decodes MJPEG by
+/// itself and calls it 420v as well.
+fn name(mode: &CaptureMode) -> String {
+    let how = if mode.compressed {
+        "compressed"
+    } else {
+        "uncompressed"
+    };
+    format!("{mode}/{how}")
+}
+
+/// The mode with this name, or with the name without its last part if only one mode can be meant by it.
+fn find_mode(modes: &[CaptureMode], text: &str) -> Result<CaptureMode, String> {
+    let is_it = |m: &&CaptureMode| name(m) == text || m.to_string() == text;
+    let mut found = modes.iter().filter(is_it);
+    let first = found
+        .next()
+        .ok_or_else(|| format!("no mode {text}, see `modes`"))?;
+    match found.find(|m| m.compressed != first.compressed) {
+        Some(other) => Err(format!("{text} can be {} or {}", name(first), name(other))),
+        None => Ok(*first),
     }
 }
 
@@ -98,8 +132,7 @@ pub fn modes() -> Result<(), MediaError> {
         println!("\n{} ({:?})", device.name, device.kind);
         println!("  id {}, model {}", device.id, device.model);
         for mode in rank_modes(&device.modes, None) {
-            let note = if mode.compressed { "  compressed" } else { "" };
-            println!("  {mode}{note}");
+            println!("  {}", name(&mode));
         }
     }
     Ok(())
@@ -169,7 +202,15 @@ pub fn capture(options: &Options) -> Result<(), MediaError> {
         return Err(MediaError::Capture("the device lists no modes".to_owned()));
     };
     ensure_access()?;
-    println!("Device: {}\nMode: {mode}", device.name);
+    println!("Device: {}\nMode: {}", device.name, name(mode));
+    // What the user chose is put back when this function ends, however it does.
+    stop_in_order();
+    let reactions = (!options.reactions).then(Reactions::forbid);
+    if let Some(reactions) = &reactions {
+        println!("{reactions}");
+    }
+    let compare = usual(mode.width, mode.height)?;
+    let before = Memory::now();
 
     let room = options.seconds as usize * 150 + 300;
     let records = Arc::new(Mutex::new((
@@ -177,11 +218,14 @@ pub fn capture(options: &Options) -> Result<(), MediaError> {
         Vec::<Recorded>::with_capacity(room),
     )));
     let reuse = Arc::new(Mutex::new(Reuse::default()));
+    let look = Arc::new(Mutex::new(Look::default()));
     let started = Instant::now();
     let capture = {
-        let (records, reuse) = (records.clone(), reuse.clone());
+        let (records, reuse, look) = (records.clone(), reuse.clone(), look.clone());
+        let compare = Compare(compare);
         Capture::watch(&device.id, mode, move |frame, sample| {
             let measured_ns = now_ns() - frame.arrival_ns();
+            look.lock().unwrap().at(&frame, &compare);
             // Read only after the capture is closed.
             let mut records = records.lock().unwrap();
             let transport = sample.transport_ns;
@@ -195,23 +239,30 @@ pub fn capture(options: &Options) -> Result<(), MediaError> {
         })?
     };
     println!("Opened in {:.0} ms", started.elapsed().as_secs_f64() * 1e3);
-    run_main_loop(Duration::from_secs(options.seconds));
+    wait(options.seconds);
     let active = capture.active_mode();
     let stats = capture.stats();
     let problem = capture.problem();
+    let (open, can_react) = (Memory::now(), capture.can_react());
     drop(capture);
+    run_main_loop(Duration::from_secs(2));
+    let after = Memory::now();
+    drop(reactions);
 
     println!(
         "Active mode: {}",
-        active.map_or("unknown".to_owned(), |mode| mode.to_string())
+        active.map_or("unknown".to_owned(), |mode| name(&mode))
     );
     println!(
-        "Frames: {} delivered, {} of them damaged, {} dropped late, {} unusable",
-        stats.delivered, stats.damaged, stats.dropped, stats.unusable
+        "Frames: {} delivered, {} of them damaged, {} over 12 ms later than usual, {} dropped late, {} unusable",
+        stats.delivered, stats.damaged, stats.tardy, stats.dropped, stats.unusable
     );
     if let Some(problem) = problem {
         println!("Problem: {problem}");
     }
+    println!("Memory before: {before}\nMemory while open: {open}\nMemory after: {after}");
+    println!("macOS stands ready to draw into the pictures: {can_react}");
+    println!("Memory of the pictures: {}", look.lock().unwrap());
     let reuse = reuse.lock().unwrap();
     println!(
         "Held for {} more frames: {} of {} overwritten meanwhile",
@@ -247,6 +298,85 @@ pub fn capture(options: &Options) -> Result<(), MediaError> {
         options.raw,
     );
     Ok(())
+}
+
+/// Set when the user or a script stops this program, which then puts back what it changed.
+static STOPPED: AtomicBool = AtomicBool::new(false);
+
+/// Runs the main loop for so long, or until the program is to stop.
+fn wait(seconds: u64) {
+    let end = Instant::now() + Duration::from_secs(seconds);
+    while Instant::now() < end && !STOPPED.load(Relaxed) {
+        run_main_loop(Duration::from_millis(100).min(end - Instant::now()));
+    }
+}
+
+/// From now on being told to stop only ends the waiting.
+fn stop_in_order() {
+    extern "C" fn stop(_: i32) {
+        STOPPED.store(true, Relaxed);
+    }
+    unsafe extern "C" {
+        fn signal(signal: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+    // SIGHUP, SIGINT and SIGTERM.
+    for number in [1, 2, 15] {
+        // SAFETY: the handler only stores to an atomic, which is allowed at any moment.
+        unsafe { signal(number, stop) };
+    }
+}
+
+/// A picture of our own that goes to the capture queue.
+struct Compare(CFRetained<CVPixelBuffer>);
+
+// SAFETY: a pixel buffer may be used from any thread, and only the queue that it is given to does.
+unsafe impl Send for Compare {}
+
+/// How quickly the processor reads the card's pictures, and what their memory says about itself.
+#[derive(Default)]
+struct Look {
+    kind: String,
+    frames: u32,
+    /// Nanoseconds for each 64 bytes, of the card's pictures and of our own.
+    times: Vec<(f64, f64)>,
+}
+
+impl Look {
+    /// Reads every so many pictures, which takes up to half a millisecond.
+    const EVERY: u32 = 30;
+
+    fn at(&mut self, frame: &Frame, compare: &Compare) {
+        if self.kind.is_empty() {
+            self.kind = kind_of_memory(frame.pixel_buffer());
+        }
+        self.frames += 1;
+        if self.frames.is_multiple_of(Self::EVERY) {
+            let own = time_to_read(&compare.0);
+            self.times.push((time_to_read(frame.pixel_buffer()), own));
+        }
+    }
+}
+
+impl std::fmt::Display for Look {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.kind)?;
+        if self.times.is_empty() {
+            return write!(f, ", too few frames to time it");
+        }
+        let least = |times: &mut dyn Iterator<Item = f64>| times.fold(f64::MAX, f64::min);
+        let card = least(&mut self.times.iter().map(|t| t.0));
+        let own = least(&mut self.times.iter().map(|t| t.1));
+        // Made memory that is not cached takes ten times as long and more.
+        let verdict = if card > 4.0 * own {
+            "NOT CACHED by the time it takes"
+        } else {
+            "cached by the time it takes"
+        };
+        write!(
+            f,
+            "; {verdict}: at best {card:.2} ns for 64 bytes, {own:.2} in memory of our own"
+        )
+    }
 }
 
 /// How the changes are distributed, for the thresholds in `Cadence`.
@@ -321,6 +451,7 @@ pub fn probe(options: &Options) -> Result<(), MediaError> {
             Ok(trial) => {
                 let result = trial.result;
                 let size = trial.frame_size.unwrap_or_default();
+                let mode = name(mode);
                 println!(
                     "| {mode} | {:.2} | {:.2} | {} | {:.2} | {}{}{} | {}x{} |",
                     result.fps,
@@ -339,12 +470,39 @@ pub fn probe(options: &Options) -> Result<(), MediaError> {
                 );
                 results.push(result);
             }
-            Err(error) => println!("| {mode} | {error} | | | | | |"),
+            Err(error) => println!("| {} | {error} | | | | | |", name(mode)),
         }
     }
     match choose_probed(&results, None) {
-        Some(best) => println!("\nAuto takes {best}"),
+        Some(best) => println!("\nAuto takes {}", name(&best)),
         None => println!("\nNo mode sent any video"),
+    }
+    Ok(())
+}
+
+/// Opens each mode in turn, as when the signal changes while the app runs, and says what stays after each. There is no window,
+/// no texture and no generator here, so whatever stays was left by macOS or by [`Capture`].
+pub fn turns(options: &Options) -> Result<(), MediaError> {
+    let device = options.device()?;
+    let modes = options.modes(&device)?;
+    ensure_access()?;
+    stop_in_order();
+    let reactions = (!options.reactions).then(Reactions::forbid);
+    if let Some(reactions) = &reactions {
+        println!("{reactions}");
+    }
+    println!("{:<44}{}", "At first", Memory::now());
+    for mode in &modes {
+        let capture = Capture::watch(&device.id, mode, |_, _| ())?;
+        wait(options.seconds);
+        println!("{:<44}{}", name(mode), Memory::now());
+        println!("{:<44}{} frames", "", capture.stats().delivered);
+        drop(capture);
+        run_main_loop(Duration::from_secs(2));
+        println!("{:<44}{}", "  closed", Memory::now());
+        if STOPPED.load(Relaxed) {
+            break;
+        }
     }
     Ok(())
 }
@@ -382,7 +540,7 @@ pub fn watch(options: &Options) -> Result<(), MediaError> {
         let mut line = format!("{:?}", status.state);
         for (what, mode) in [("mode", status.mode), ("trying", status.trying)] {
             if let Some(mode) = mode {
-                line += &format!(", {what} {mode}");
+                line += &format!(", {what} {}", name(&mode));
             }
         }
         if let Some((w, h)) = status.frame_size {
@@ -411,29 +569,7 @@ pub fn watch(options: &Options) -> Result<(), MediaError> {
     Ok(())
 }
 
-pub fn change() -> Result<(), MediaError> {
-    println!("{:<34}{:>9}{:>9}{:>9}", "ms", "p50", "p95", "max");
-    for (w, h) in [(2560, 1440), (3840, 2160)] {
-        let scene = SyntheticScene::new(w, h, 7);
-        // Enough memory that a frame is not in the CPU's cache when its turn comes, as with new ones.
-        let frames: Vec<Frame> = (0..16)
-            .map(|i| scene.frame(f64::from(i) / 60.0))
-            .collect::<Result<_, _>>()?;
-        for (name, pause) in [("back to back", 0), ("at 60 fps", 16)] {
-            let mut meter = ChangeMeter::new(60);
-            let mut times = Vec::new();
-            for frame in frames.iter().cycle().take(320) {
-                std::thread::sleep(Duration::from_millis(pause));
-                let started = Instant::now();
-                meter.measure(frame)?;
-                times.push(started.elapsed().as_secs_f64() * 1e3);
-            }
-            line(&format!("{w}x{h} {name}"), times);
-        }
-    }
-    Ok(())
-}
-
+/// Prints the median, the 95th percentile and the largest.
 fn line(name: &str, mut values: Vec<f64>) {
     values.sort_unstable_by(f64::total_cmp);
     let Some(last) = values.len().checked_sub(1) else {
@@ -452,6 +588,46 @@ fn line(name: &str, mut values: Vec<f64>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// As the Hagibis UHC08 lists them.
+    #[test]
+    fn a_mode_that_is_listed_twice_has_to_be_named_in_full() {
+        let mode = |width, height, compressed| CaptureMode {
+            width,
+            height,
+            fps: 60.0,
+            fourcc: u32::from_be_bytes(*b"420v"),
+            compressed,
+        };
+        let raw = mode(2560, 1440, false);
+        let jpeg = mode(2560, 1440, true);
+        let large = mode(3840, 2160, true);
+        let modes = [raw, jpeg, large, large];
+        assert_eq!(find_mode(&modes, &name(&jpeg)), Ok(jpeg));
+        assert_eq!(find_mode(&modes, &name(&raw)), Ok(raw));
+        assert_eq!(find_mode(&modes, "3840x2160@60/420v"), Ok(large));
+        assert_eq!(
+            find_mode(&modes, "2560x1440@60/420v"),
+            Err("2560x1440@60/420v can be 2560x1440@60/420v/uncompressed or 2560x1440@60/420v/compressed".to_owned())
+        );
+        assert!(find_mode(&modes, "3840x2160@60/420v/uncompressed").is_err());
+    }
+
+    #[test]
+    fn slow_memory_is_told_by_the_time_it_takes() {
+        let look = |card, own| {
+            let times = vec![(9.0 * card, own), (card, 9.0 * own)];
+            Look {
+                kind: "not known".to_owned(),
+                frames: 60,
+                times,
+            }
+            .to_string()
+        };
+        assert!(look(2.4, 0.3).starts_with("not known; NOT CACHED"));
+        assert!(look(0.4, 0.3).starts_with("not known; cached"));
+        assert_eq!(Look::default().to_string(), ", too few frames to time it");
+    }
 
     #[test]
     fn a_frame_that_is_filled_again_is_noticed() {

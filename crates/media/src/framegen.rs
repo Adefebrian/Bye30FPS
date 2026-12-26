@@ -11,8 +11,8 @@ use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
 
 use crate::applechoice::AppleWay;
-use crate::applegen::{AppleGen, ApplePair, AppleTimings};
-use crate::hybrid::{self, Hybrid, HybridPair, Way};
+use crate::applegen::{AppleGen, AppleTimings};
+use crate::hybrid::{self, Hybrid, HybridPair};
 use crate::motion::{BLOCK, MotionField};
 use crate::still::Moved;
 use crate::{
@@ -111,7 +111,8 @@ pub enum Verdict {
     /// changes and slow fades are `Ready`.
     Fade,
     /// A large part of the picture appeared or went away on the spot, as when a window opens or closes.
-    /// There is no motion to follow there. The pairs before and after are not affected.
+    /// There is no motion to follow there. Or it is the first pair of a scene that moves: nobody knows yet what stands still
+    /// in front of it, and text would be torn. The pairs before and after are not affected.
     PartCut,
     /// The picture moves further than the motion limit allows.
     TooFast,
@@ -292,7 +293,7 @@ struct RenderInfo {
 impl Pair {
     /// Both real frames at the size that [`FrameGen::enlarge_to`] was told.
     pub fn enlarge(&mut self, frames: [Frame; 2]) {
-        if let Some(WithApplePair::Detailed(pair)) = &mut self.apple {
+        if let Some(WithApplePair::Whole(pair) | WithApplePair::Carried(pair)) = &mut self.apple {
             pair.enlarge(frames);
         }
     }
@@ -388,26 +389,42 @@ impl FrameGen {
         }
     }
 
+    /// The same: only the image in the middle of a pair is Apple's, and the others are real frames, moved along the motion. After
+    /// [`FrameGen::only_base`].
+    pub fn carry_beside(&mut self) {
+        if let Some(apple) = &mut self.apple
+            && let Some(engine) = &mut apple.whole
+        {
+            engine.carry_beside();
+        }
+    }
+
     /// The same: every image is made of the real frames alone, moved along Apple's motion, as for games of 50 frames per
     /// second and more.
     pub fn only_carried(&mut self) -> Result<(), MediaError> {
         if let Some(apple) = &mut self.apple {
-            *apple = WithApple::carrying(&self.gpu, (self.w, self.h))?;
+            *apple = WithApple::carrying(&self.gpu, (self.w, self.h), self.motion_size)?;
         }
         Ok(())
     }
 
-    /// Makes images of this size, larger than the frames, with the detail of enlarged ones: [`Pair::enlarge`] has to bring those
-    /// before the first image. Only with Apple's engine, whose image of the frames as they are is the base.
+    /// Makes images of this size from the next pair on, with the detail of enlarged frames: [`Pair::enlarge`] has to bring those
+    /// before the first image of each pair. With the size of the frames themselves it is as it was. Quick, because the engine goes
+    /// on. Only for Apple's, whose image of the frames as they are is the base.
     pub fn enlarge_to(&mut self, size: (u32, u32)) -> Result<(), MediaError> {
-        self.only_base(size, hybrid::MOST_WIDTH)
+        match &mut self.apple {
+            Some(apple) => apple.resize(size),
+            None if size == (self.w, self.h) => Ok(()),
+            None => Err(MediaError::Create("images larger than the frames")),
+        }
     }
 
     /// For tests and measurements: images of `size` out of the real frames and an image of Apple's that is at most `base`
     /// wide, whatever the size of the frames is.
     pub fn only_base(&mut self, size: (u32, u32), base: u32) -> Result<(), MediaError> {
         if let Some(apple) = &mut self.apple {
-            *apple = WithApple::on_base(&self.gpu, (self.w, self.h), size, base)?;
+            let frames = (self.w, self.h);
+            *apple = WithApple::on_base(&self.gpu, frames, self.motion_size, size, base)?;
         }
         Ok(())
     }
@@ -420,10 +437,6 @@ impl FrameGen {
         quality: MotionQuality,
         engine: FrameGenEngine,
     ) -> Result<Self, MediaError> {
-        let apple = match engine {
-            FrameGenEngine::Apple => Some(WithApple::new(gpu, (w, h))?),
-            FrameGenEngine::Own => None,
-        };
         let output = FramePool::new(w, h)?;
         let across = match engine {
             FrameGenEngine::Own => MOTION_WIDTH,
@@ -435,6 +448,10 @@ impl FrameGen {
             (across, (scaled as u32).next_multiple_of(2))
         } else {
             (w, h)
+        };
+        let apple = match engine {
+            FrameGenEngine::Apple => Some(WithApple::new(gpu, (w, h), motion_size)?),
+            FrameGenEngine::Own => None,
         };
         let half_size = (
             (motion_size.0 / 2).next_multiple_of(2),
@@ -577,7 +594,11 @@ impl FrameGen {
                 });
             }
         }
-        if let Some(apple) = &mut self.apple {
+        let carries = match &mut self.apple {
+            Some(apple) => apple.carries(&pair.a, &pair.b)?,
+            None => false,
+        };
+        if let (Some(apple), false) = (&mut self.apple, carries) {
             pair.apple = apple.begin(&pair.a, &pair.b)?;
             if pair.apple.is_none() {
                 pair.verdict = Verdict::Loading;
@@ -602,6 +623,10 @@ impl FrameGen {
         // Forward runs at full size, because it decides the picture. Backward only has to tell what is
         // covered, so half size will do, for a third of the time. The hardware does one after the other.
         let forward = Estimate::start(&mut self.forward, &a.motion, &b.motion);
+        // Without Apple's engine nothing is as urgent as the motion, and the GPU makes the copies meanwhile.
+        if let (Some(apple), true) = (&mut self.apple, carries) {
+            pair.apple = apple.carry([&pair.a, &pair.b], [&a.motion, &b.motion])?;
+        }
         for half in [&a, &b] {
             half.wait()?;
         }
@@ -660,7 +685,8 @@ impl FrameGen {
         // behind something. A window that opens or closes does it once. So only a jump is an event.
         let same_way = follows && detail_before * pair.detail_change > 0.0;
         let steady = if same_way { detail_before.abs() } else { 0.0 };
-        if pair.detail_change.abs() - steady > SUDDEN_DETAIL {
+        let first = pair.apple.as_ref().is_some_and(WithApplePair::is_first);
+        if pair.detail_change.abs() - steady > SUDDEN_DETAIL || (first && most) {
             pair.verdict = Verdict::PartCut;
         } else if pair.speed > 1.0 {
             pair.verdict = Verdict::TooFast;
@@ -985,36 +1011,44 @@ const QUICK: u32 = 8;
 struct WithApple {
     gpu: Gpu,
     size: (u32, u32),
+    /// Of the images, if somebody enlarges the frames for them.
+    images: (u32, u32),
+    /// Of the pictures that the hardware finds the motion on.
+    looked: (u32, u32),
     /// For pairs that leave it the time. `None` if it is never wanted.
-    whole: Option<Whole>,
+    whole: Option<Box<Hybrid>>,
     /// For short pairs, once there were enough of them.
     carried: Option<Box<Hybrid>>,
     short: u32,
 }
 
-enum Whole {
-    /// Up to 1080p Apple's engine makes them at their size.
-    Apple(Box<AppleGen>),
-    /// Larger, it makes a small base for them.
-    Detailed(Box<Hybrid>),
+/// Whether two frames follow each other as those of a game of 50 frames per second and more do. A frame and itself do not: that is
+/// how the app shows the engine one frame at a time while it loads.
+fn is_short(a: &Frame, b: &Frame) -> bool {
+    !a.is_same(b) && b.pts_ns().abs_diff(a.pts_ns()) < SHORT.as_nanos() as u64
 }
 
 enum WithApplePair {
-    Apple(ApplePair),
-    Detailed(HybridPair),
+    Whole(HybridPair),
     Carried(HybridPair),
 }
 
+impl WithApplePair {
+    /// See [`HybridPair::is_first`].
+    fn is_first(&self) -> bool {
+        let (WithApplePair::Whole(pair) | WithApplePair::Carried(pair)) = self;
+        pair.is_first()
+    }
+}
+
 impl WithApple {
-    fn new(gpu: &Gpu, size: (u32, u32)) -> Result<WithApple, MediaError> {
-        let whole = if size.0 > hybrid::MOST_WIDTH {
-            Whole::Detailed(Box::new(Hybrid::new(gpu, size, Way::Detail)?))
-        } else {
-            Whole::Apple(Box::new(AppleGen::new(gpu, size)?))
-        };
+    fn new(gpu: &Gpu, size: (u32, u32), looked: (u32, u32)) -> Result<WithApple, MediaError> {
+        let whole = Box::new(Hybrid::new(gpu, size)?);
         Ok(WithApple {
             gpu: gpu.clone(),
             size,
+            images: size,
+            looked,
             whole: Some(whole),
             carried: None,
             short: 0,
@@ -1024,8 +1058,7 @@ impl WithApple {
     /// See [`AppleGen::only`].
     fn only(&mut self, way: AppleWay) -> Result<(), MediaError> {
         match &mut self.whole {
-            Some(Whole::Apple(engine)) => engine.only(way),
-            Some(Whole::Detailed(engine)) => engine.only(way),
+            Some(engine) => engine.only(way),
             None => Ok(()),
         }
     }
@@ -1033,45 +1066,70 @@ impl WithApple {
     fn on_base(
         gpu: &Gpu,
         source: (u32, u32),
+        looked: (u32, u32),
         size: (u32, u32),
         base: u32,
     ) -> Result<WithApple, MediaError> {
-        let whole = Hybrid::with_base(gpu, source, size, base, Way::Detail)?;
+        let whole = Hybrid::with_base(gpu, source, size, base)?;
         Ok(WithApple {
             gpu: gpu.clone(),
             size: source,
-            whole: Some(Whole::Detailed(Box::new(whole))),
+            images: size,
+            looked,
+            whole: Some(Box::new(whole)),
             carried: None,
             short: 0,
         })
     }
 
-    fn carrying(gpu: &Gpu, size: (u32, u32)) -> Result<WithApple, MediaError> {
+    fn carrying(gpu: &Gpu, size: (u32, u32), looked: (u32, u32)) -> Result<WithApple, MediaError> {
         Ok(WithApple {
             gpu: gpu.clone(),
             size,
+            images: size,
+            looked,
             whole: None,
-            carried: Some(Box::new(Hybrid::new(gpu, size, Way::Carry)?)),
+            carried: Some(Box::new(Hybrid::carrying(gpu, size, looked)?)),
             short: 0,
         })
     }
 
-    fn begin(&mut self, a: &Frame, b: &Frame) -> Result<Option<WithApplePair>, MediaError> {
-        let short = b.pts_ns().abs_diff(a.pts_ns()) < SHORT.as_nanos() as u64;
+    /// See [`FrameGen::enlarge_to`].
+    fn resize(&mut self, images: (u32, u32)) -> Result<(), MediaError> {
+        self.images = images;
+        let engines = self.whole.iter_mut().chain(&mut self.carried);
+        engines
+            .into_iter()
+            .try_for_each(|engine| engine.resize(images))
+    }
+
+    /// Whether this pair gets its images without Apple's engine. To be asked once for each.
+    fn carries(&mut self, a: &Frame, b: &Frame) -> Result<bool, MediaError> {
+        let short = is_short(a, b);
         self.short = if short { self.short + 1 } else { 0 };
         if self.short == QUICK && self.carried.is_none() {
-            let new = Hybrid::new(&self.gpu, self.size, Way::Carry)?;
+            let mut new = Hybrid::carrying(&self.gpu, self.size, self.looked)?;
+            new.resize(self.images)?;
             self.carried = Some(Box::new(new));
         }
-        if (short || self.whole.is_none())
-            && let Some(engine) = &mut self.carried
-            && let Some(pair) = engine.begin(a, b)?
-        {
-            return Ok(Some(WithApplePair::Carried(pair)));
-        }
+        Ok((short || self.whole.is_none()) && self.carried.is_some())
+    }
+
+    /// See [`WithApple::carries`]. With the pictures that the hardware finds the motion on: small copies of them cost less than
+    /// those of the frames.
+    fn carry(
+        &mut self,
+        [a, b]: [&Frame; 2],
+        looks: [&Frame; 2],
+    ) -> Result<Option<WithApplePair>, MediaError> {
+        let engine = self.carried.as_mut();
+        let engine = engine.ok_or(MediaError::Create("engine for this pair"))?;
+        Ok(engine.begin(a, b, looks)?.map(WithApplePair::Carried))
+    }
+
+    fn begin(&mut self, a: &Frame, b: &Frame) -> Result<Option<WithApplePair>, MediaError> {
         Ok(match &mut self.whole {
-            Some(Whole::Apple(engine)) => engine.begin(a, b)?.map(WithApplePair::Apple),
-            Some(Whole::Detailed(engine)) => engine.begin(a, b)?.map(WithApplePair::Detailed),
+            Some(engine) => engine.begin(a, b, [a, b])?.map(WithApplePair::Whole),
             None => None,
         })
     }
@@ -1083,11 +1141,7 @@ impl WithApple {
         most: bool,
     ) -> Result<AppleTimings, MediaError> {
         match (pair, &mut self.whole, &mut self.carried) {
-            (WithApplePair::Apple(pair), Some(Whole::Apple(engine)), _) => {
-                engine.finish(pair, moved, most)?;
-                Ok(engine.timings)
-            }
-            (WithApplePair::Detailed(pair), Some(Whole::Detailed(engine)), _)
+            (WithApplePair::Whole(pair), Some(engine), _)
             | (WithApplePair::Carried(pair), _, Some(engine)) => {
                 engine.finish(pair, moved, most)?;
                 Ok(engine.timings)
@@ -1099,10 +1153,7 @@ impl WithApple {
     /// See [`AppleGen::pass`].
     fn pass(&mut self, pair: &WithApplePair, moved: Moved, most: bool) -> Result<(), MediaError> {
         match (pair, &mut self.whole, &mut self.carried) {
-            (WithApplePair::Apple(pair), Some(Whole::Apple(engine)), _) => {
-                engine.pass(pair, moved, most)
-            }
-            (WithApplePair::Detailed(pair), Some(Whole::Detailed(engine)), _)
+            (WithApplePair::Whole(pair), Some(engine), _)
             | (WithApplePair::Carried(pair), _, Some(engine)) => engine.pass(pair, moved, most),
             _ => Err(MediaError::Create("engine for this pair")),
         }
@@ -1117,13 +1168,9 @@ impl WithApple {
         done: impl FnOnce(Frame, Result<Duration, MediaError>) + Send + 'static,
     ) -> Result<(Frame, AppleTimings), MediaError> {
         match (pair, &mut self.whole, &mut self.carried) {
-            (WithApplePair::Apple(pair), Some(Whole::Apple(engine)), _) => {
-                let frame = engine.image(pair, moved, phase, strength, done)?;
-                Ok((frame, engine.timings))
-            }
-            (WithApplePair::Detailed(pair), Some(Whole::Detailed(engine)), _)
+            (WithApplePair::Whole(pair), Some(engine), _)
             | (WithApplePair::Carried(pair), _, Some(engine)) => {
-                let frame = engine.image(pair, phase, strength, done)?;
+                let frame = engine.image(pair, moved, phase, strength, done)?;
                 Ok((frame, engine.timings))
             }
             _ => Err(MediaError::Create("engine for this pair")),
@@ -1411,6 +1458,16 @@ mod tests {
         assert!(result(&pair).is_ok());
         pair.work.0.insert(0, commands);
         assert!(matches!(result(&pair), Err(MediaError::Gpu(_))));
+    }
+
+    #[test]
+    fn a_frame_with_itself_is_no_pair_of_a_quick_game() {
+        let at =
+            |ms: u64| Frame::from_nv12(64, 64, &[128; 64 * 64 * 3 / 2], ms * 1_000_000, 0).unwrap();
+        let first = at(0);
+        assert!(!is_short(&first, &first.clone()));
+        assert!(is_short(&first, &at(16)));
+        assert!(!is_short(&first, &at(33)));
     }
 
     #[test]

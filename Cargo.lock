@@ -22,6 +22,10 @@ version = "0.1.0"
 dependencies = [
  "b30-core",
  "b30-media",
+ "objc2",
+ "objc2-core-foundation",
+ "objc2-core-video",
+ "objc2-io-surface",
 ]
 
 [[package]]

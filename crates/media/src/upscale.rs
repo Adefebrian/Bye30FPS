@@ -1,8 +1,10 @@
 //! AI Upscale: enlarges real frames to the size they are shown at, before images are generated from them.
 
+mod detail;
 mod fast;
 mod layout;
 mod neural;
+mod steady;
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -15,6 +17,8 @@ use objc2_metal::*;
 
 use crate::frame::checked_size;
 use crate::{ComputePipeline, Frame, Gpu, MediaError};
+use detail::Detail;
+pub use detail::{Cells, DetailNet, Restored, Restorer, UpscaleBase};
 use fast::Fast;
 use layout::{Axis, MAX_COUNT};
 use neural::Neural;
@@ -27,6 +31,8 @@ pub enum UpscaleEngine {
     /// Apple's low latency super resolution, on the Neural Engine, in tiles. A little closer to the original than `Fast`
     /// from 1440p on, and far slower: about 10 ms for a 1440p frame when nothing else runs, more in a game.
     Neural,
+    /// A network of our own, which puts back the lines and edges that a small signal has lost, within limits.
+    Detail,
 }
 
 /// An enlarged frame, complete, and what it took.
@@ -36,7 +42,7 @@ pub struct Upscaled {
     pub frame: Frame,
     /// Time on the GPU.
     pub gpu: Duration,
-    /// From the first tile to the last on the Neural Engine. Zero for `Fast`.
+    /// From the first tile to the last on the Neural Engine, or what the network took. Zero for `Fast`.
     pub neural: Duration,
 }
 
@@ -49,7 +55,7 @@ pub enum Started {
     Filling(Frame),
     /// `done` has the result, or gets it later.
     Later,
-    /// `Neural` still works on the frame before. Nothing happens and `done` is not called: show the frame as it is, or
+    /// `Neural` or `Detail` still works on the frame before. Nothing happens and `done` is not called: show the frame as it is, or
     /// a later one.
     Busy,
 }
@@ -66,6 +72,7 @@ pub struct Upscaler {
 enum Engine {
     Fast(Fast),
     Neural(Neural),
+    Detail(Detail),
 }
 
 impl Upscaler {
@@ -74,6 +81,8 @@ impl Upscaler {
         match engine {
             UpscaleEngine::Fast => true,
             UpscaleEngine::Neural => neural::is_supported(),
+            // Every Mac with an Apple chip has a Neural Engine.
+            UpscaleEngine::Detail => cfg!(target_arch = "aarch64"),
         }
     }
 
@@ -96,47 +105,77 @@ impl Upscaler {
         (size.0 > source.0 && size.1 > source.1).then_some(size)
     }
 
-    /// Prepares everything. Not on a thread that draws: `Neural` takes one to five seconds the first time a size is
-    /// used, until macOS has compiled and stored its model, and about 0.02 seconds after that.
+    /// Prepares everything. Not on a thread that draws: `Neural` and `Detail` take one to five seconds the first time a size
+    /// is used, until macOS has compiled and stored the model, and about 0.02 seconds after that.
     pub fn new(
         gpu: &Gpu,
         engine: UpscaleEngine,
         source: (u32, u32),
         target: (u32, u32),
     ) -> Result<Upscaler, MediaError> {
-        for (w, h) in [source, target] {
-            checked_size(w as usize, h as usize)?;
-        }
-        if target.0 < source.0 || target.1 < source.1 {
-            return Err(MediaError::SizeMismatch {
-                a: source,
-                b: target,
-            });
-        }
-        let made = autoreleasepool(|_| match engine {
+        Upscaler::made(gpu, source, target, || match engine {
             UpscaleEngine::Fast => Fast::new(gpu, source, target).map(Engine::Fast),
             UpscaleEngine::Neural => Neural::new(gpu, source, target).map(Engine::Neural),
-        })?;
-        Ok(Upscaler {
-            gpu: gpu.clone(),
-            source,
-            engine: made,
+            UpscaleEngine::Detail => Detail::new(gpu, source, target).map(Engine::Detail),
         })
     }
 
-    /// Where tiles meet, in pixels of the target, across and down. Empty for `Fast`. For tests.
+    /// [`UpscaleEngine::Detail`] with this network over this base.
+    pub fn with_network(
+        gpu: &Gpu,
+        network: Box<dyn Restorer>,
+        base: UpscaleBase,
+        source: (u32, u32),
+        target: (u32, u32),
+    ) -> Result<Upscaler, MediaError> {
+        Upscaler::made(gpu, source, target, || {
+            Detail::with(gpu, network, base, source, target).map(Engine::Detail)
+        })
+    }
+
+    fn made(
+        gpu: &Gpu,
+        source: (u32, u32),
+        target: (u32, u32),
+        engine: impl FnOnce() -> Result<Engine, MediaError>,
+    ) -> Result<Upscaler, MediaError> {
+        checked_sizes(source, target)?;
+        Ok(Upscaler {
+            gpu: gpu.clone(),
+            source,
+            engine: autoreleasepool(|_| engine())?,
+        })
+    }
+
+    /// Pictures of another size from the next frame on. The network of `Detail` stays loaded, the other engines are made
+    /// anew. After an error everything is as it was.
+    pub fn resize(&mut self, target: (u32, u32)) -> Result<(), MediaError> {
+        let (gpu, source) = (&self.gpu, self.source);
+        checked_sizes(source, target)?;
+        autoreleasepool(|_| {
+            match &mut self.engine {
+                Engine::Fast(fast) => *fast = Fast::new(gpu, source, target)?,
+                Engine::Neural(neural) => *neural = Neural::new(gpu, source, target)?,
+                Engine::Detail(detail) => detail.resize(source, target)?,
+            }
+            Ok(())
+        })
+    }
+
+    /// Where tiles meet, in pixels of the target, across and down. Empty for all but `Neural`. For tests.
     pub fn seams(&self) -> [Vec<u32>; 2] {
         match &self.engine {
-            Engine::Fast(_) => Default::default(),
+            Engine::Fast(_) | Engine::Detail(_) => Default::default(),
             Engine::Neural(neural) => neural.seams(),
         }
     }
 
     /// Starts to enlarge a frame and returns. The GPU work that fills the frame must be committed for `Fast` and
-    /// complete for `Neural`.
+    /// complete for the others.
     ///
-    /// `sharpness` from 0 to 100 says how sharp the filter of `Fast` is, and how much to use of what `Neural` makes.
-    /// The rest of `Neural` is the frame through a neutral filter. In the middle both are closest to the original.
+    /// `sharpness` from 0 to 100 says how sharp the filter of `Fast` is, and how much to use of what the others make.
+    /// The rest of `Neural` is the frame through a neutral filter. In the middle both are closest to the original. The
+    /// rest of `Detail` is its base, and at 0 there is nothing else, bit for bit.
     ///
     /// `done` gets the result once, when the picture is complete, on a thread of Metal or VideoToolbox, or at once on
     /// this one if it could not start. It must be quick.
@@ -157,8 +196,23 @@ impl Upscaler {
         autoreleasepool(|_| match &mut self.engine {
             Engine::Fast(fast) => fast.upscale(&self.gpu, frame, share, done),
             Engine::Neural(neural) => neural.upscale(frame, share, done),
+            Engine::Detail(detail) => detail.upscale(frame, share, done),
         })
     }
+}
+
+/// Sizes that frames can have, the second no smaller than the first.
+fn checked_sizes(source: (u32, u32), target: (u32, u32)) -> Result<(), MediaError> {
+    for (w, h) in [source, target] {
+        checked_size(w as usize, h as usize)?;
+    }
+    if target.0 < source.0 || target.1 < source.1 {
+        return Err(MediaError::SizeMismatch {
+            a: source,
+            b: target,
+        });
+    }
+    Ok(())
 }
 
 /// Matches `Tiles` in upscale.metal.
@@ -223,25 +277,37 @@ struct Fitter {
     chroma: ComputePipeline,
 }
 
+const SHADERS: &str = include_str!("../shaders/upscale.metal");
+
+/// These shaders of a file with this name and text.
+fn shaders<const N: usize>(
+    gpu: &Gpu,
+    file: &str,
+    text: &str,
+    names: [&str; N],
+) -> Result<[ComputePipeline; N], MediaError> {
+    let library = gpu.compile(file, text)?;
+    let pipeline = |name: &str| {
+        let function = library
+            .newFunctionWithName(&NSString::from_str(name))
+            .ok_or_else(|| MediaError::MissingShader(name.to_owned()))?;
+        gpu.device()
+            .newComputePipelineStateWithFunction_error(&function)
+            .map_err(|error| MediaError::Pipeline {
+                name: name.to_owned(),
+                message: error.localizedDescription().to_string(),
+            })
+    };
+    let made: Vec<_> = names.into_iter().map(pipeline).collect::<Result<_, _>>()?;
+    made.try_into()
+        .map_err(|_| MediaError::Create("shaders of AI Upscale"))
+}
+
 impl Fitter {
     /// `luma` is the shader that makes the luma.
     fn new(gpu: &Gpu, luma: &str) -> Result<Fitter, MediaError> {
-        let library = gpu.compile("upscale.metal", include_str!("../shaders/upscale.metal"))?;
-        let pipeline = |name: &str| {
-            let function = library
-                .newFunctionWithName(&NSString::from_str(name))
-                .ok_or_else(|| MediaError::MissingShader(name.to_owned()))?;
-            gpu.device()
-                .newComputePipelineStateWithFunction_error(&function)
-                .map_err(|error| MediaError::Pipeline {
-                    name: name.to_owned(),
-                    message: error.localizedDescription().to_string(),
-                })
-        };
-        Ok(Fitter {
-            luma: pipeline(luma)?,
-            chroma: pipeline("fit_chroma")?,
-        })
+        let [luma, chroma] = shaders(gpu, "upscale.metal", SHADERS, [luma, "fit_chroma"])?;
+        Ok(Fitter { luma, chroma })
     }
 
     /// Fills `made` from the frame and from the enlarged luma, if there is any, whose tiles are sorted by row and then

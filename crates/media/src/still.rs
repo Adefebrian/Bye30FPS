@@ -35,17 +35,19 @@ pub(crate) struct Still {
     count: ComputePipeline,
     settle: ComputePipeline,
     soften: ComputePipeline,
-    /// How sure it is, after the latest pair and after the one before.
-    counts: [Texture; 2],
+    /// How sure it is, and for how long a place has been the same. After the latest pair and after the one before.
+    known: [Texture; 2],
     /// What the latest pair said, before the places around it were asked.
     said: Texture,
-    /// How far the known places are, for each place.
+    /// How far the known places are, for each place, after the latest pair.
     reach: Retained<ProtocolObject<dyn MTLBuffer>>,
     /// For frames that come after the latest pair, for its B, and for its A.
     hide: [Texture; 3],
     keep: Texture,
     /// How many were looked at one after the other.
     pairs: u32,
+    /// Whether frames were left out before the pair that comes next.
+    jumped: bool,
 }
 
 /// `StillInfo` in `still.metal`.
@@ -63,6 +65,7 @@ impl Still {
     pub(crate) fn new(gpu: &Gpu, (w, h): (u32, u32)) -> Result<Still, MediaError> {
         let private = |format| gpu.scratch_texture(format, w / 2, h / 2, MTLStorageMode::Private);
         let texture = || private(MTLPixelFormat::R8Unorm);
+        let two = || private(MTLPixelFormat::RG8Unorm);
         let (bytes, options) = (w / 2 * (h / 2) * 4, MTLResourceOptions::StorageModePrivate);
         Ok(Still {
             across: gpu.pipeline("still_across")?,
@@ -70,8 +73,8 @@ impl Still {
             count: gpu.pipeline("still_count")?,
             settle: gpu.pipeline("still_settle")?,
             soften: gpu.pipeline("still_keep")?,
-            counts: [texture()?, texture()?],
-            said: private(MTLPixelFormat::RG8Unorm)?,
+            known: [two()?, two()?],
+            said: two()?,
             reach: gpu
                 .device()
                 .newBufferWithLength_options(bytes as usize, options)
@@ -79,6 +82,7 @@ impl Still {
             hide: [texture()?, texture()?, texture()?],
             keep: texture()?,
             pairs: 0,
+            jumped: false,
         })
     }
 
@@ -93,9 +97,15 @@ impl Still {
         moved: Moved,
         most: bool,
     ) -> Result<(), MediaError> {
-        self.counts.swap(0, 1);
+        self.known.swap(0, 1);
         self.hide.rotate_right(1);
-        let ([now, before], [hide, of_b, of_a]) = (&self.counts, &self.hide);
+        let ([now, before], [hide, of_b, of_a]) = (&self.known, &self.hide);
+        // Then the engine got both frames at the same time.
+        let of_a = if std::mem::take(&mut self.jumped) {
+            of_b
+        } else {
+            of_a
+        };
         let info = Info {
             inside,
             cell: moved.cell,
@@ -111,14 +121,14 @@ impl Still {
         value(&encoder, 0, &info);
         // SAFETY: the shaders read and write one value per place, for which the buffer is large enough.
         unsafe { encoder.setBuffer_offset_atIndex(Some(&self.reach), 0, 1) };
-        textures(&encoder, &[before]);
-        dispatch(&encoder, &self.across, h, 1);
-        dispatch(&encoder, &self.down, w, 1);
         textures(&encoder, &[luma_a, luma_b, moved.field, before, &self.said]);
         dispatch(&encoder, &self.count, w, h);
         textures(&encoder, &[luma_a, luma_b, before, &self.said, now]);
         dispatch(&encoder, &self.settle, w, h);
-        textures(&encoder, &[now, of_a, of_b, hide, &self.keep]);
+        textures(&encoder, &[now]);
+        dispatch(&encoder, &self.across, h, 1);
+        dispatch(&encoder, &self.down, w, 1);
+        textures(&encoder, &[now, &self.said, of_a, of_b, hide, &self.keep]);
         dispatch(&encoder, &self.soften, w, h);
         encoder.endEncoding();
         // The commands keep the field, and later pairs only write to it after them.
@@ -127,9 +137,14 @@ impl Still {
         Ok(())
     }
 
-    /// Before a pair that does not follow the last one: what was still in another scene says nothing.
+    /// Before the first pair of a scene: what was still in another one says nothing.
     pub(crate) fn forget(&mut self) {
         self.pairs = 0;
+    }
+
+    /// Before a pair that comes a little later in the same scene than the end of the last one.
+    pub(crate) fn jump(&mut self) {
+        self.jumped = true;
     }
 
     /// What an engine must not see of the frames that it gets next, at half the size of the frame. It reads this before

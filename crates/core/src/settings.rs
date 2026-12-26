@@ -32,12 +32,14 @@ options! {
         Uhd60 = "4k60", Qhd120 = "2k120", Qhd60 = "2k60", Fhd120 = "1080p120", Fhd60 = "1080p60", Auto = "auto"
     }
     Upscale { Off = "off", Cepat = "cepat", Neural = "neural" }
+    ScreenSync { Auto = "auto", Hidup = "hidup", Mati = "mati" }
+    Response { Auto = "auto", Off = "off", Ringan = "ringan", Kuat = "kuat" }
+    Glow { Off = "off", Lembut = "lembut", Kuat = "kuat" }
     Aspect { Fit = "fit", Fill = "fill", Pixel = "pixel" }
     Margin { Us100 = "0.1", Us500 = "0.5", Us1000 = "1.0" }
     Preset {
-        Kompetitif = "kompetitif", Seimbang = "seimbang", Sinematik = "sinematik",
-        OpenWorld = "open_world", Olahraga = "olahraga", Rpg = "rpg",
-        Balapan = "balapan", Shooter = "shooter", Fighting = "fighting"
+        OpenWorld = "open_world", Rpg = "rpg", Balapan = "balapan",
+        Olahraga = "olahraga", Shooter = "shooter", Fighting = "fighting"
     }
 }
 
@@ -45,6 +47,14 @@ impl Upscale {
     /// The one after this. After the last comes the first.
     pub fn next(self) -> Upscale {
         let at = Self::ALL.iter().position(|u| *u == self).unwrap_or(0);
+        Self::ALL[(at + 1) % Self::ALL.len()]
+    }
+}
+
+impl Glow {
+    /// The one after this. After the last comes the first.
+    pub fn next(self) -> Glow {
+        let at = Self::ALL.iter().position(|g| *g == self).unwrap_or(0);
         Self::ALL[(at + 1) % Self::ALL.len()]
     }
 }
@@ -63,27 +73,82 @@ impl Signal {
     }
 }
 
-/// What a preset sets: mode, frames in the buffer, motion quality, motion limit, HUD protection.
-type Tuning = (FrameGenMode, u8, MotionQuality, MotionLimit, HudProtection);
+/// What a preset sets. All else is the user's: colours, sound, sync, and what depends on the Mac and the card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tuning {
+    pub mode: FrameGenMode,
+    /// For this mode only. The other one keeps its own.
+    pub signal: Signal,
+    pub upscale: Upscale,
+    pub limit: MotionLimit,
+    pub glow: Glow,
+    /// These three are only for Macs without Apple's engine, which has one quality, keeps text by itself, and is in time.
+    pub quality: MotionQuality,
+    pub hud: HudProtection,
+    pub reserve: u8,
+}
 
 impl Preset {
-    /// Measured with `b30-bench games`. What measured no better than the default is the
-    /// default. `Tinggi` takes longer than a refresh at 120 Hz, so it needs a frame in the buffer.
+    /// Each differs from every other in something that can be seen or felt on every Mac, see
+    /// `every_preset_does_something_of_its_own` in the app.
     ///
-    /// The margin and the stutter guard are in no preset: they depend on this Mac, and on how evenly a game runs.
-    fn tuning(self) -> Tuning {
-        use FrameGenMode::{Direct, Smooth};
-        use {HudProtection as H, MotionLimit as L, MotionQuality as Q};
+    /// Smooth is for games at 30 fps; one that has 60 of its own goes through it without delay. What came of the other values is
+    /// measured with `b30-bench games`. `Tinggi` takes longer than a refresh at 120 Hz, so it needs a
+    /// frame in the buffer.
+    pub fn tuning(self) -> Tuning {
+        let smooth = Tuning {
+            mode: FrameGenMode::Smooth,
+            signal: Signal::Uhd60,
+            // Rests at 4K, where nothing is to be enlarged, and is there once a smaller signal is chosen.
+            upscale: Upscale::Neural,
+            limit: MotionLimit::TanpaBatas,
+            glow: Glow::Off,
+            quality: MotionQuality::Seimbang,
+            hud: HudProtection::Kuat,
+            reserve: 0,
+        };
+        // Nothing here waits: AI would hold every frame back.
+        let direct = Tuning {
+            mode: FrameGenMode::Direct,
+            upscale: Upscale::Cepat,
+            limit: MotionLimit::Normal,
+            hud: HudProtection::Normal,
+            ..smooth
+        };
         match self {
-            Preset::Kompetitif => (Direct, 0, Q::Seimbang, L::Normal, H::Normal),
-            Preset::Seimbang => (Smooth, 0, Q::Seimbang, L::Normal, H::Normal),
-            Preset::Sinematik => (Smooth, 1, Q::Tinggi, L::Normal, H::Normal),
-            Preset::OpenWorld => (Smooth, 0, Q::Seimbang, L::TanpaBatas, H::Kuat),
-            Preset::Olahraga => (Smooth, 0, Q::Seimbang, L::Tinggi, H::Kuat),
-            Preset::Rpg => (Smooth, 1, Q::Tinggi, L::Normal, H::Kuat),
-            Preset::Balapan => (Smooth, 0, Q::Seimbang, L::TanpaBatas, H::Kuat),
-            Preset::Shooter => (Direct, 0, Q::Seimbang, L::Normal, H::Normal),
-            Preset::Fighting => (Direct, 0, Q::Seimbang, L::Normal, H::Normal),
+            Preset::OpenWorld => smooth,
+            // Slow cameras: what moves too fast to be generated well stays as it is.
+            Preset::Rpg => Tuning {
+                limit: MotionLimit::Normal,
+                glow: Glow::Lembut,
+                quality: MotionQuality::Tinggi,
+                reserve: 1,
+                ..smooth
+            },
+            // The card sends the small signal about 12 ms sooner, and AI makes up for the size.
+            Preset::Balapan => Tuning {
+                signal: Signal::Fhd60,
+                ..smooth
+            },
+            Preset::Olahraga => direct,
+            Preset::Shooter => Tuning {
+                signal: Signal::Fhd120,
+                ..direct
+            },
+            Preset::Fighting => Tuning {
+                signal: Signal::Fhd60,
+                ..direct
+            },
+        }
+    }
+
+    /// Names that only older versions wrote.
+    fn from_older(text: &str) -> Option<Preset> {
+        match text {
+            "kompetitif" => Some(Preset::Shooter),
+            "seimbang" => Some(Preset::OpenWorld),
+            "sinematik" => Some(Preset::Rpg),
+            _ => None,
         }
     }
 }
@@ -138,17 +203,21 @@ pub struct Settings {
     pub contrast: i8,
     pub saturation: i8,
     pub gamma: i8,
-    /// How much the picture is sharpened, 0..=100.
+    /// How much of what `upscale` adds is used, or without it how far the filter of the window sharpens, 0..=100.
     pub sharpness: u8,
-    /// How a picture smaller than the screen is enlarged.
+    /// How a picture smaller than the screen is enlarged. `Neural` is "AI", whatever network that is in this version.
     pub upscale: Upscale,
+    /// How far the slow pixels of the display are pushed when the picture changes.
+    pub response: Response,
+    /// How far lamps, the sun and glints go above white, on a display that can show that.
+    pub glow: Glow,
     /// Spare frames buffered, 0..=2.
     pub reserve: u8,
     /// Fill the gap when the game drops a frame, for half a content frame of extra delay.
     pub stutter_guard: bool,
     /// Whether images change between two refreshes of the display. Without it they are seen sooner, and a line can tear
-    /// through them. Only Direct goes without, see [`Settings::is_synced`].
-    pub screen_sync: bool,
+    /// through them. Auto goes without for as long as they are seen whole. Only Direct does, see [`Settings::sync`].
+    pub screen_sync: ScreenSync,
     /// Kept free for generated images that take longer than usual.
     pub margin: Margin,
     pub auto_degrade: bool,
@@ -182,12 +251,12 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            chosen: Preset::Seimbang,
+            chosen: Preset::OpenWorld,
             mode: FrameGenMode::Smooth,
             output: OutputFps::F120,
             quality: MotionQuality::Seimbang,
-            limit: MotionLimit::Normal,
-            hud: HudProtection::Normal,
+            limit: MotionLimit::TanpaBatas,
+            hud: HudProtection::Kuat,
             content: ContentOverride::Auto,
             range: ColorRange::Auto,
             aspect: Aspect::Fit,
@@ -195,11 +264,13 @@ impl Default for Settings {
             contrast: 0,
             saturation: 0,
             gamma: 0,
-            sharpness: 50,
-            upscale: Upscale::Off,
+            sharpness: 100,
+            upscale: Upscale::Neural,
+            response: Response::Auto,
+            glow: Glow::Off,
             reserve: 0,
             stutter_guard: false,
-            screen_sync: true,
+            screen_sync: ScreenSync::Auto,
             margin: Margin::Us100,
             auto_degrade: true,
             device: String::new(),
@@ -207,7 +278,7 @@ impl Default for Settings {
             refused_devices: Vec::new(),
             capture_mode: String::new(),
             signal: Signal::Uhd60,
-            signal_smooth: Signal::Fhd60,
+            signal_smooth: Signal::Uhd60,
             volume: 100,
             audio_offset_ms: 0,
             audio_output: String::new(),
@@ -224,8 +295,11 @@ impl Settings {
     pub const OLD_KEYS: [&str; 4] = ["muted", "sound_devices", "quiet_devices", "native_120"];
 
     /// Whether images wait for a refresh of the display. In Smooth always, for they are only even that way.
-    pub fn is_synced(&self) -> bool {
-        self.screen_sync || self.mode != FrameGenMode::Direct
+    pub fn sync(&self) -> ScreenSync {
+        match self.mode {
+            FrameGenMode::Direct => self.screen_sync,
+            FrameGenMode::Smooth => ScreenSync::Hidup,
+        }
     }
 
     /// Size and rate for the mode in use. Direct and Smooth each keep their own.
@@ -257,22 +331,34 @@ impl Settings {
         applied == *self
     }
 
+    /// The preset that was chosen last, although some of what it sets may have been changed since.
+    pub fn chosen_preset(&self) -> Preset {
+        self.chosen
+    }
+
     /// Sets what [`Preset::tuning`] says, and remembers the name. In Smooth the rate of the game is found out too: with a wrong
     /// one by hand nothing is generated, or images come at the wrong moments.
     pub fn apply_preset(&mut self, p: Preset) {
+        let tuning = p.tuning();
         self.chosen = p;
-        (self.mode, self.reserve, self.quality, self.limit, self.hud) = p.tuning();
+        (self.mode, self.upscale, self.limit) = (tuning.mode, tuning.upscale, tuning.limit);
+        (self.quality, self.hud) = (tuning.quality, tuning.hud);
+        (self.reserve, self.glow) = (tuning.reserve, tuning.glow);
+        self.choose_signal(tuning.signal);
+        // 60 only ever takes images away.
+        self.output = OutputFps::F120;
         if self.mode == FrameGenMode::Smooth {
             self.content = ContentOverride::Auto;
         }
     }
 
-    /// Puts the settings of one group back to their defaults.
+    /// Puts the settings of one group back to what they are with the chosen preset, or to their defaults where it says nothing
+    /// about them. The preset stays: somebody with one for shooters does not want another game by resetting the sound.
     pub fn reset(&mut self, section: Section) {
-        let base = Self::default();
+        let mut base = Self::default();
+        base.apply_preset(self.chosen);
         match section {
             Section::FrameGen => {
-                self.chosen = base.chosen;
                 self.mode = base.mode;
                 self.output = base.output;
                 self.quality = base.quality;
@@ -287,6 +373,8 @@ impl Settings {
                 self.gamma = base.gamma;
                 self.sharpness = base.sharpness;
                 self.upscale = base.upscale;
+                self.response = base.response;
+                self.glow = base.glow;
                 self.range = base.range;
                 self.aspect = base.aspect;
             }
@@ -337,9 +425,11 @@ impl Settings {
             ("gamma", self.gamma.to_string()),
             ("sharpness", self.sharpness.to_string()),
             ("upscale", self.upscale.as_str().to_owned()),
+            ("response", self.response.as_str().into()),
+            ("glow", self.glow.as_str().into()),
             ("reserve", self.reserve.to_string()),
             ("stutter_guard", self.stutter_guard.to_string()),
-            ("screen_sync", self.screen_sync.to_string()),
+            ("screen_sync", self.screen_sync.as_str().into()),
             ("margin", self.margin.as_str().into()),
             ("auto_degrade", self.auto_degrade.to_string()),
             ("device", known_device(&self.device).to_owned()),
@@ -366,7 +456,7 @@ impl Settings {
         let (mut signal, mut prefers_120) = (None, false);
         for (key, v) in it {
             match key {
-                "preset" => chosen = Preset::parse(v),
+                "preset" => chosen = Preset::parse(v).or_else(|| Preset::from_older(v)),
                 "mode" => set(&mut s.mode, FrameGenMode::parse(v)),
                 "output" => set(&mut s.output, OutputFps::parse(v)),
                 "quality" => set(&mut s.quality, MotionQuality::parse(v)),
@@ -382,9 +472,15 @@ impl Settings {
                 "sharpness" => set(&mut s.sharpness, number(v, 0, 100)),
                 // "auto" of older versions did what Off does.
                 "upscale" => set(&mut s.upscale, Upscale::parse(v)),
+                "response" => set(&mut s.response, Response::parse(v)),
+                "glow" => set(&mut s.glow, Glow::parse(v)),
                 "reserve" => set(&mut s.reserve, number(v, 0, 2)),
                 "stutter_guard" => set(&mut s.stutter_guard, v.parse().ok()),
-                "screen_sync" => set(&mut s.screen_sync, v.parse().ok()),
+                // It was only on or off in older versions. On was the default, so nobody chose it.
+                "screen_sync" => {
+                    let off = (v == "false").then_some(ScreenSync::Mati);
+                    set(&mut s.screen_sync, ScreenSync::parse(v).or(off));
+                }
                 "margin" => set(&mut s.margin, Margin::parse(v)),
                 "device" => s.device = known_device(v).to_owned(),
                 "video_devices" => s.video_devices = lines(v),
@@ -482,7 +578,7 @@ mod tests {
             ),
             (FrameGenMode::Smooth, OutputFps::F120, 0, 0, 2)
         );
-        assert_eq!(s.preset(), Some(Preset::Seimbang));
+        assert_eq!(s.preset(), Some(Preset::OpenWorld));
     }
 
     #[test]
@@ -492,8 +588,8 @@ mod tests {
             (s.quality, s.limit, s.hud, s.content, s.range, s.aspect),
             (
                 MotionQuality::Seimbang,
-                MotionLimit::Normal,
-                HudProtection::Normal,
+                MotionLimit::TanpaBatas,
+                HudProtection::Kuat,
                 ContentOverride::Auto,
                 ColorRange::Auto,
                 Aspect::Fit
@@ -508,19 +604,24 @@ mod tests {
             (100, true, false, true)
         );
         assert!(!s.stutter_guard);
-        assert!(s.screen_sync);
+        assert_eq!(s.screen_sync, ScreenSync::Auto);
     }
 
     #[test]
     fn editing_makes_custom() {
         // Everything that a preset sets.
-        let edits: [fn(&mut Settings); 6] = [
+        let edits: [fn(&mut Settings); 11] = [
             |s| s.mode = FrameGenMode::Direct,
+            |s| s.output = OutputFps::F60,
             |s| s.reserve = 2,
             |s| s.quality = MotionQuality::Hemat,
             |s| s.limit = MotionLimit::Rendah,
             |s| s.hud = HudProtection::Off,
             |s| s.content = ContentOverride::F60,
+            |s| s.upscale = Upscale::Off,
+            |s| s.glow = Glow::Kuat,
+            |s| s.choose_signal(Signal::Qhd60),
+            |s| s.capture_mode = "1920 1080 60 1 false".to_owned(),
         ];
         for edit in edits {
             let mut s = Settings::default();
@@ -528,10 +629,10 @@ mod tests {
             let before = s.clone();
             edit(&mut s);
             assert_eq!(s.preset(), None);
-            // Back as it was, it is the preset again.
-            (s.mode, s.reserve, s.quality) = (before.mode, before.reserve, before.quality);
-            (s.limit, s.hud, s.content) = (before.limit, before.hud, before.content);
-            assert_eq!(s.preset(), Some(Preset::OpenWorld));
+            assert_eq!(s.chosen_preset(), Preset::OpenWorld);
+            // Chosen once more, it is as it was.
+            s.apply_preset(Preset::OpenWorld);
+            assert_eq!(s, before);
         }
     }
 
@@ -539,7 +640,7 @@ mod tests {
     fn volume_does_not_make_custom() {
         let mut s = Settings::default();
         s.volume = 10;
-        assert_eq!(s.preset(), Some(Preset::Seimbang));
+        assert_eq!(s.preset(), Some(Preset::OpenWorld));
     }
 
     #[test]
@@ -549,9 +650,12 @@ mod tests {
             s.apply_preset(p);
             assert_eq!(s.preset(), Some(p));
             let mut sets = vec!["preset", "mode", "reserve", "quality", "limit", "hud"];
-            if s.mode == FrameGenMode::Smooth {
-                sets.push("content");
-            }
+            sets.extend(["output", "upscale", "glow", "capture_mode"]);
+            // The other mode keeps its own signal.
+            sets.extend(match s.mode {
+                FrameGenMode::Smooth => vec!["signal_smooth", "content"],
+                FrameGenMode::Direct => vec!["signal"],
+            });
             for ((key, now), (_, before)) in s.to_pairs().into_iter().zip(all_changed().to_pairs())
             {
                 assert!(now == before || sets.contains(&key), "{p:?} sets {key}");
@@ -573,65 +677,69 @@ mod tests {
 
     #[test]
     fn what_presets_set() {
-        use FrameGenMode::*;
-        let of = |p| {
-            let mut s = Settings::default();
-            s.apply_preset(p);
-            (s.mode, s.reserve, s.quality, s.limit, s.hud)
-        };
-        use {HudProtection as H, MotionLimit as L, MotionQuality as Q};
-        let direct = (Direct, 0, Q::Seimbang, L::Normal, H::Normal);
-        for p in [Preset::Kompetitif, Preset::Shooter, Preset::Fighting] {
-            assert_eq!(of(p), direct, "{p:?}");
-        }
-        assert_eq!(
-            of(Preset::Seimbang),
-            (Smooth, 0, Q::Seimbang, L::Normal, H::Normal)
-        );
         for &p in Preset::ALL {
-            let (_, reserve, quality, ..) = of(p);
+            let tuning = p.tuning();
             // It takes longer than one refresh at 120 Hz.
-            assert!(quality != Q::Tinggi || reserve > 0, "{p:?}");
+            let late = tuning.quality == MotionQuality::Tinggi && tuning.reserve == 0;
+            assert!(!late, "{p:?}");
+            // In Direct AI would hold every frame back, and who chooses such a preset wants the least delay.
+            let waits = tuning.mode == FrameGenMode::Direct && tuning.upscale == Upscale::Neural;
+            assert!(!waits, "{p:?}");
+            // Presets are chosen for a game. No two may come to the same.
+            let same = Preset::ALL.iter().filter(|other| other.tuning() == tuning);
+            assert_eq!(same.count(), 1, "{p:?}");
         }
     }
 
     #[test]
-    fn the_chosen_name_is_remembered_also_among_equals() {
+    fn the_chosen_name_is_remembered() {
         let mut s = Settings::default();
-        for p in [Preset::Shooter, Preset::Fighting, Preset::Kompetitif] {
+        for &p in Preset::ALL {
             s.apply_preset(p);
             assert_eq!(from(&s).preset(), Some(p));
+            s.choose_signal(Signal::Qhd60);
+            let again = from(&s);
+            assert_eq!((again.preset(), again.chosen_preset()), (None, p));
         }
     }
 
     #[test]
     fn settings_from_before_presets_had_names_still_load() {
         let of = |pairs: &[(&str, &str)]| Settings::from_pairs(pairs.iter().copied()).preset();
-        assert_eq!(of(&[]), Some(Preset::Seimbang));
-        assert_eq!(
-            of(&[("mode", "direct"), ("output", "60")]),
-            Some(Preset::Kompetitif)
-        );
-        let sinematik = [("reserve", "1"), ("quality", "tinggi")];
-        assert_eq!(of(&sinematik), Some(Preset::Sinematik));
+        assert_eq!(of(&[]), Some(Preset::OpenWorld));
+        assert_eq!(of(&[("signal_smooth", "1080p60")]), Some(Preset::Balapan));
         // Images at a strength of 40 were 40 % image and 60 % the frame before, so everything was seen twice. Nothing is
         // left to set it back with, so it does not count any more.
-        assert_eq!(of(&[("strength", "40")]), Some(Preset::Seimbang));
+        assert_eq!(of(&[("strength", "40")]), Some(Preset::OpenWorld));
         // From a later version.
-        assert_eq!(of(&[("preset", "puzzle")]), Some(Preset::Seimbang));
+        assert_eq!(of(&[("preset", "puzzle")]), Some(Preset::OpenWorld));
+    }
+
+    /// Presets that no longer exist go by the name of the one that took their place, with the values that were saved.
+    #[test]
+    fn older_presets_have_a_new_name() {
+        for (old, new) in [
+            ("kompetitif", Preset::Shooter),
+            ("seimbang", Preset::OpenWorld),
+            ("sinematik", Preset::Rpg),
+        ] {
+            let s = Settings::from_pairs([("preset", old), ("mode", "direct")].into_iter());
+            assert_eq!((s.chosen_preset(), s.mode), (new, FrameGenMode::Direct));
+        }
     }
 
     #[test]
     fn round_trip() {
         let mut s = Settings::default();
-        s.apply_preset(Preset::Kompetitif);
+        s.apply_preset(Preset::Shooter);
         s.gamma = -20;
         assert_eq!(from(&s), s);
     }
 
     #[test]
     fn reset_section_only_touches_section() {
-        let (changed, base) = (all_changed(), Settings::default());
+        let (changed, mut base) = (all_changed(), Settings::default());
+        base.apply_preset(changed.chosen);
         let keys = |a: &Settings, b: &Settings| -> Vec<&'static str> {
             let pairs = a.to_pairs().into_iter().zip(b.to_pairs());
             pairs.filter(|(a, b)| a != b).map(|(a, _)| a.0).collect()
@@ -642,15 +750,16 @@ mod tests {
             s.reset(section);
             let touched = keys(&s, &changed);
             assert!(!touched.is_empty(), "{section:?}");
-            // Back to the default, all that it touched.
+            // Back to what the preset says, or to the default, all that it touched.
             let left = keys(&s, &base);
             assert!(touched.iter().all(|key| !left.contains(key)), "{section:?}");
             // Nothing belongs to two sections.
             assert!(touched.iter().all(|key| !seen.contains(key)), "{section:?}");
             seen.extend(touched);
         }
-        // And nothing to none.
-        assert_eq!(seen.len(), changed.to_pairs().len());
+        // And nothing to none, but for the preset itself.
+        assert_eq!(seen.len() + 1, changed.to_pairs().len());
+        assert!(!seen.contains(&"preset"));
     }
 
     #[test]
@@ -714,19 +823,41 @@ mod tests {
     }
 
     #[test]
-    fn the_automatic_upscale_of_older_versions_is_off() {
+    fn the_automatic_upscale_of_older_versions_is_what_a_new_user_gets() {
         let upscale = |v| Settings::from_pairs([("upscale", v)].into_iter()).upscale;
-        assert_eq!(upscale("auto"), Upscale::Off);
+        // Nobody chose it, so it is what a new user gets.
+        assert_eq!(upscale("auto"), Settings::default().upscale);
         assert_eq!(upscale("cepat"), Upscale::Cepat);
-        assert_eq!(Settings::default().upscale, Upscale::Off);
-        let mut s = Settings::default();
-        for preset in Preset::ALL {
-            s.apply_preset(*preset);
-            assert_eq!(s.upscale, Upscale::Off);
-        }
+        assert_eq!(upscale("off"), Upscale::Off);
         let steps = [Upscale::Cepat, Upscale::Neural, Upscale::Off];
         assert_eq!(
             Upscale::ALL.iter().map(|u| u.next()).collect::<Vec<_>>(),
+            steps
+        );
+    }
+
+    #[test]
+    fn the_response_of_the_display_is_left_to_the_app_unless_chosen() {
+        let response = |v| Settings::from_pairs([("response", v)].into_iter()).response;
+        for &chosen in Response::ALL {
+            assert_eq!(response(chosen.as_str()), chosen);
+        }
+        assert_eq!(response("extreme"), Response::Auto);
+        assert_eq!(Settings::default().response, Response::Auto);
+    }
+
+    /// Not before the user has seen it.
+    #[test]
+    fn light_above_white_is_off_unless_chosen() {
+        let glow = |v| Settings::from_pairs([("glow", v)].into_iter()).glow;
+        for &chosen in Glow::ALL {
+            assert_eq!(glow(chosen.as_str()), chosen);
+        }
+        assert_eq!(glow("terang"), Glow::Off);
+        assert_eq!(Settings::default().glow, Glow::Off);
+        let steps = [Glow::Lembut, Glow::Kuat, Glow::Off];
+        assert_eq!(
+            Glow::ALL.iter().map(|g| g.next()).collect::<Vec<_>>(),
             steps
         );
     }
@@ -776,12 +907,12 @@ mod tests {
 
     fn all_changed() -> Settings {
         Settings {
-            chosen: Preset::Fighting,
+            chosen: Preset::Rpg,
             mode: FrameGenMode::Direct,
             output: OutputFps::F60,
             quality: MotionQuality::Hemat,
-            limit: MotionLimit::TanpaBatas,
-            hud: HudProtection::Kuat,
+            limit: MotionLimit::Rendah,
+            hud: HudProtection::Off,
             content: ContentOverride::F40,
             range: ColorRange::Limited,
             aspect: Aspect::Pixel,
@@ -790,10 +921,12 @@ mod tests {
             saturation: 33,
             gamma: -7,
             sharpness: 35,
-            upscale: Upscale::Neural,
+            upscale: Upscale::Off,
+            response: Response::Kuat,
+            glow: Glow::Kuat,
             reserve: 2,
             stutter_guard: true,
-            screen_sync: false,
+            screen_sync: ScreenSync::Hidup,
             margin: Margin::Us1000,
             auto_degrade: false,
             device: "0x1\tModel 1\tName".to_owned(),
@@ -813,16 +946,34 @@ mod tests {
 
     #[test]
     fn only_direct_goes_without_waiting_for_the_screen() {
-        let synced = |mode, screen_sync| {
-            let s = Settings {
-                mode,
-                screen_sync,
-                ..Settings::default()
+        for screen_sync in ScreenSync::ALL.iter().copied() {
+            let sync = |mode| {
+                let s = Settings {
+                    mode,
+                    screen_sync,
+                    ..Settings::default()
+                };
+                s.sync()
             };
-            s.is_synced()
-        };
-        assert!(synced(FrameGenMode::Direct, true) && synced(FrameGenMode::Smooth, false));
-        assert!(!synced(FrameGenMode::Direct, false));
+            assert_eq!(sync(FrameGenMode::Direct), screen_sync);
+            assert_eq!(sync(FrameGenMode::Smooth), ScreenSync::Hidup);
+        }
+    }
+
+    /// Older versions had a switch, which was on unless the user turned it off.
+    #[test]
+    fn a_saved_switch_for_the_screen_becomes_a_choice() {
+        let read = |v| Settings::from_pairs([("screen_sync", v)].into_iter()).screen_sync;
+        for (saved, want) in [
+            ("true", ScreenSync::Auto),
+            ("false", ScreenSync::Mati),
+            ("auto", ScreenSync::Auto),
+            ("hidup", ScreenSync::Hidup),
+            ("mati", ScreenSync::Mati),
+            ("", ScreenSync::Auto),
+        ] {
+            assert_eq!(read(saved), want, "{saved:?}");
+        }
     }
 
     #[test]

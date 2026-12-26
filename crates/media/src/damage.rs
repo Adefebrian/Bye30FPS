@@ -8,13 +8,11 @@
 //! First every row of a coarse grid is compared with the one above it, which finds where there is an edge that the last
 //! good picture did not have. Only the strongest few of those are looked at line by line.
 
-use crate::MediaError;
-use crate::frame::Lock;
+use crate::frame::{BLOCK, Plane, copy_line};
 
-/// Lines between two rows of the grid, and pixels between two points of a row.
+/// Lines between two rows of the grid. In a row, the luma points and the chroma of a block of 64 pixels are averaged to a cell,
+/// because fine texture differs from row to row in any picture.
 const STEP: usize = 8;
-/// Points that are averaged to a cell of a row. Fine texture differs from row to row in any picture.
-const JOIN: usize = 8;
 /// Differences are kept in this fraction of a level. They are sums over luma, Cb and Cr, averaged along the line.
 const LEVEL: u32 = 16;
 /// How much further from the one above a row must be than in the last good picture. Of 842 pieces of damage in 54 real
@@ -57,9 +55,8 @@ impl Line {
 #[derive(Default)]
 pub(crate) struct DamageMeter {
     size: (usize, usize),
-    /// Two rows of the grid.
-    above: Line,
-    here: Line,
+    /// The cells of all rows of the grid, one row after the other.
+    cells: Line,
     /// How far each row is from the one above it, in this picture and in the last good one.
     edges: Vec<u32>,
     good: Vec<u32>,
@@ -73,41 +70,44 @@ pub(crate) struct DamageMeter {
     twice: Line,
     /// What is left of the difference after each move.
     left: Vec<u32>,
+    /// Lines as they are in the picture.
+    copies: [Vec<u8>; 4],
 }
 
 impl DamageMeter {
-    /// Whether the picture is damaged. `luma` has the points of the grid, with `columns` in each row. The first picture
-    /// of a size counts as good.
-    pub fn is_damaged(
-        &mut self,
-        lock: &Lock,
-        size: (usize, usize),
-        luma: &[u8],
-        columns: usize,
-    ) -> Result<bool, MediaError> {
-        let cells = columns / JOIN;
-        if cells == 0 {
-            return Ok(false);
-        }
+    /// Where the means of luma, Cb and Cr in each whole block of the grid's rows belong, before [`DamageMeter::is_damaged`]
+    /// is asked about a picture of this size.
+    pub fn colours(&mut self, size: (usize, usize), rows: usize) -> [&mut [u8]; 3] {
         if self.size != size {
-            self.resize(size, cells, luma.len() / columns);
+            self.resize(size, rows);
         }
-        for (r, points) in luma.chunks_exact(columns).enumerate() {
-            std::mem::swap(&mut self.above, &mut self.here);
-            self.here
-                .join_grid(points, line(lock, 1, first_line(r) / 2, size.0)?);
-            if r > 0 {
-                let [y, cb, cr] = [0, 1, 2].map(|c| difference(&self.above.0[c], &self.here.0[c]));
-                self.edges[r] = (y + cb + cr) * LEVEL / cells as u32;
+        self.cells.0.each_mut().map(Vec::as_mut_slice)
+    }
+
+    /// Whether the picture is damaged. The first one of a size counts as good.
+    pub fn is_damaged(&mut self, planes: &[Plane; 2]) -> bool {
+        let cells = self.size.0 / BLOCK;
+        if cells == 0 {
+            return false;
+        }
+        self.edges.fill(0);
+        for plane in &self.cells.0 {
+            let rows = plane.chunks_exact(cells);
+            let pairs = rows.clone().zip(rows.skip(1));
+            for (edge, (above, here)) in self.edges.iter_mut().skip(1).zip(pairs) {
+                *edge += difference(above, here);
             }
         }
-        let damaged = self.known && self.has_moved(lock)?;
+        for edge in &mut self.edges {
+            *edge = *edge * LEVEL / cells as u32;
+        }
+        let damaged = self.known && self.has_moved(planes);
         self.in_row = if damaged { self.in_row + 1 } else { 0 };
         if !self.holds() {
             std::mem::swap(&mut self.edges, &mut self.good);
             self.known = true;
         }
-        Ok(damaged)
+        damaged
     }
 
     /// Whether the last good picture should stay instead of the one that was looked at last.
@@ -115,12 +115,11 @@ impl DamageMeter {
         (1..=MAX_HELD).contains(&self.in_row)
     }
 
-    fn resize(&mut self, size: (usize, usize), cells: usize, rows: usize) {
+    fn resize(&mut self, size: (usize, usize), rows: usize) {
         self.size = size;
         self.known = false;
         self.in_row = 0;
-        self.above.resize(cells);
-        self.here.resize(cells);
+        self.cells.resize(rows * (size.0 / BLOCK));
         let long = size.0 / cell(size.0);
         self.upper.resize(long);
         self.lower.resize(long);
@@ -133,10 +132,14 @@ impl DamageMeter {
             values.clear();
             values.resize(count, 0);
         }
+        for copy in &mut self.copies {
+            copy.clear();
+            copy.resize(size.0, 0);
+        }
     }
 
     /// Looks at the strongest new edges.
-    fn has_moved(&mut self, lock: &Lock) -> Result<bool, MediaError> {
+    fn has_moved(&mut self, planes: &[Plane; 2]) -> bool {
         let mut looked = [0; MAX_LOOKS];
         for i in 0..MAX_LOOKS {
             // What stands still is there again, and what moves slowly at most one row away.
@@ -151,26 +154,29 @@ impl DamageMeter {
             if strength < MIN_EDGE {
                 break;
             }
-            if self.is_moved_below(lock, row)? {
-                return Ok(true);
+            if self.is_moved_below(planes, row) {
+                return true;
             }
             looked[i] = row;
         }
-        Ok(false)
+        false
     }
 
     /// Whether the picture goes on moved, or in the wrong colours, below the edge between this row and the one above.
-    fn is_moved_below(&mut self, lock: &Lock, row: usize) -> Result<bool, MediaError> {
+    fn is_moved_below(&mut self, planes: &[Plane; 2], row: usize) -> bool {
         let (w, h) = self.size;
-        let above = strongest_edge(lock, first_line(row - 1), w)?;
+        let above = strongest_edge(planes, first_line(row - 1), &mut self.copies);
+        let [luma, chroma, ..] = &mut self.copies;
         // Damage begins in the middle of a line, and the colours of two lines are one, so not the lines at the edge.
         for (y, out) in [
             (above.saturating_sub(1), &mut self.upper),
             ((above + 2).min(h - 1), &mut self.lower),
         ] {
-            out.join(line(lock, 0, y, w)?, line(lock, 1, y / 2, w)?, cell(w));
+            copy_line(planes[0].line(y), luma);
+            copy_line(planes[1].line(y / 2), chroma);
+            out.join(luma, chroma, cell(w));
         }
-        Ok(self.is_recoloured() || self.is_moved(cell(w)))
+        self.is_recoloured() || self.is_moved(cell(w))
     }
 
     /// Whether exchanging Cb and Cr explains the edge and no move does without it.
@@ -236,28 +242,6 @@ impl DamageMeter {
 }
 
 impl Line {
-    /// `luma` is a row of points, `chroma` the whole line of Cb and Cr next to it.
-    fn join_grid(&mut self, luma: &[u8], chroma: &[u8]) {
-        let [y, cb, cr] = &mut self.0;
-        for (y, points) in y.iter_mut().zip(luma.as_chunks::<JOIN>().0) {
-            *y = (points.iter().map(|p| u16::from(*p)).sum::<u16>() / JOIN as u16) as u8;
-        }
-        let chroma = chroma.as_chunks::<{ JOIN * STEP }>().0;
-        for ((cb, cr), bytes) in cb.iter_mut().zip(cr).zip(chroma) {
-            // Every second eight bytes: sixteen pairs. Four at a time with 16 bits for each sum, as this is most of what
-            // a picture costs.
-            const EVEN: u64 = 0x00FF_00FF_00FF_00FF;
-            let (mut blue, mut red) = (0, 0);
-            for eight in bytes.as_chunks::<8>().0.iter().step_by(2) {
-                let pairs = u64::from_le_bytes(*eight);
-                blue += pairs & EVEN;
-                red += pairs >> 8 & EVEN;
-            }
-            let mean = |sums: u64| (sums.wrapping_mul(0x0001_0001_0001_0001) >> 48) / 16;
-            (*cb, *cr) = (mean(blue) as u8, mean(red) as u8);
-        }
-    }
-
     /// Averages `cell` pixels at a time.
     fn join(&mut self, luma: &[u8], chroma: &[u8], cell: usize) {
         let [y, cb, cr] = &mut self.0;
@@ -284,22 +268,28 @@ fn cell(w: usize) -> usize {
     8 * w.div_ceil(2560)
 }
 
-/// The line from `top` on, before the next row of the grid, that differs most from the one below it.
-fn strongest_edge(lock: &Lock, top: usize, w: usize) -> Result<usize, MediaError> {
+/// The line from `top` on, before the next row of the grid, that differs most from the one below it. `top` is even. Every line
+/// is read from the picture once.
+fn strongest_edge(planes: &[Plane; 2], top: usize, copies: &mut [Vec<u8>; 4]) -> usize {
+    let [luma, luma_below, chroma, chroma_below] = copies;
+    copy_line(planes[0].line(top), luma);
+    copy_line(planes[1].line(top / 2), chroma);
     let mut strongest = (0, top);
     for y in top..top + STEP {
-        let mut edge = difference(line(lock, 0, y, w)?, line(lock, 0, y + 1, w)?);
+        copy_line(planes[0].line(y + 1), luma_below);
+        let mut edge = difference(luma, luma_below);
+        std::mem::swap(luma, luma_below);
         if y % 2 == 1 {
-            let chroma = [y / 2, y / 2 + 1].map(|y| line(lock, 1, y, w));
-            let [upper, lower] = chroma;
+            copy_line(planes[1].line(y / 2 + 1), chroma_below);
             // Half as many samples in all, but both count.
-            edge += 2 * difference(upper?, lower?);
+            edge += 2 * difference(chroma, chroma_below);
+            std::mem::swap(chroma, chroma_below);
         }
         if edge > strongest.0 {
             strongest = (edge, y);
         }
     }
-    Ok(strongest.1)
+    strongest.1
 }
 
 /// The ring from every place on.
@@ -321,12 +311,4 @@ fn difference(a: &[u8], b: &[u8]) -> u32 {
 fn mean(values: &[u8]) -> i32 {
     let sum: u32 = values.iter().map(|v| u32::from(*v)).sum();
     (sum / values.len().max(1) as u32) as i32
-}
-
-/// A line of one plane, which must be inside the picture.
-fn line<'a>(lock: &'a Lock, plane: usize, y: usize, w: usize) -> Result<&'a [u8], MediaError> {
-    let start = lock.row(plane, y)?;
-    // SAFETY: lines hold `w` bytes in both planes. The buffer stays locked while the slice is in use, and a captured
-    // frame is not written to.
-    Ok(unsafe { std::slice::from_raw_parts(start, w) })
 }

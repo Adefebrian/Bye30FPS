@@ -19,7 +19,7 @@ use objc2_metal::{MTLPixelFormat, MTLTexture};
 use objc2_video_toolbox::*;
 
 use crate::frame::{new_buffer, new_pool};
-use crate::{Gpu, MediaError, Texture, guard};
+use crate::{Gpu, MediaError, Texture, awake, guard};
 
 /// A buffer of half floats: a picture for one of Apple's processors, or the motion that one of them found.
 ///
@@ -180,6 +180,7 @@ impl Session {
         }
         let pending = Pending::default();
         let (answer, busy) = (pending.0.clone(), self.busy.clone());
+        let work = Mutex::new(Some(awake::hold()));
         let handler = RcBlock::new(
             move |_: NonNull<ProtocolObject<dyn VTFrameProcessorParameters>>,
                   error: *mut NSError| {
@@ -187,6 +188,7 @@ impl Session {
                     // SAFETY: the error, if there is one, is valid during the call.
                     let error = unsafe { error.as_ref() };
                     let result = error.map_or(Ok(()), |error| Err(failed(error)));
+                    drop(work.lock().unwrap_or_else(PoisonError::into_inner).take());
                     busy.store(false, Release);
                     let (place, arrived) = &*answer;
                     *place.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
@@ -195,7 +197,7 @@ impl Session {
             },
         );
         // SAFETY: the parameters are for this kind of session. VideoToolbox keeps them, and the buffers in them, until
-        // it is done. It copies the block, which owns nothing but the place for the answer.
+        // it is done. It copies the block, which owns the place for the answer and what keeps a core awake until then.
         unsafe {
             self.processor
                 .processWithParameters_completionHandler(parameters, &handler);

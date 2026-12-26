@@ -9,7 +9,10 @@
 // around it does not move.
 //
 // What is known is not lost because something bright passes behind it. It goes when most of what is known around it goes, too. And a
-// place without contrast between known ones, such as a field of a map, becomes known with time.
+// place without contrast between known ones, such as a field of a map, becomes known with time. In a bar it belongs to them at once.
+//
+// Someone whom the camera follows stands still on the screen as well, until he moves or light falls on him. If the engine had not
+// seen him before, there would be nothing to show then. So it only misses what has been the same for a while, as far as is known.
 
 struct StillInfo {
     Inside inside;
@@ -34,6 +37,9 @@ constant float STILL_CORNER = 14.0 / 255.0;  // a change in every direction, so 
 constant float STILL_FAINT = 6.0 / 255.0;    // the same where the scene shines through
 constant int STILL_BESIDE = 3;               // of 16 places around, to belong to them
 constant uint STILL_BETWEEN = 200;           // places to the known ones on all four sides, at most
+constant uint STILL_NARROW = 24;             // and from one side to the other if it is in a bar
+constant float STILL_AGE = 1.0 / 12.0;       // so many pairs without a change until the engine does not see it any more
+constant float STILL_OLD = 0.99;             // which is then
 constant float STILL_TWICE = 0.4;
 constant float STILL_SURE = 0.7;
 constant float STILL_FIRST = 0.87;
@@ -43,39 +49,41 @@ constant int STILL_DENSE = 5;                // so many of 25 places have to agr
 constant uint STILL_STAYED = 1;         // or
 constant uint STILL_CHANGED = 2;        // or neither
 constant uint STILL_EDGE = 4;           // it is as it was, but may be a straight edge
+constant uint STILL_SAME = 8;           // it is as it was, or only got brighter or darker as a whole
 
 constexpr sampler still_linear(coord::normalized, address::clamp_to_edge, filter::linear);
 constexpr sampler still_pixels(coord::pixel, address::clamp_to_edge, filter::nearest);
 
-// How far the nearest known places are, in places: to the left, to the right, above and below. One thread per row.
-kernel void still_across(texture2d<float, access::read> before [[texture(0)]],
+// How far the nearest known places are, in places: to the left, to the right, above and below. For this pair and for the next one. One
+// thread per row.
+kernel void still_across(texture2d<float, access::read> known [[texture(0)]],
                          device uchar4 *reach [[buffer(1)]],
                          uint row [[thread_position_in_grid]]) {
-    uint width = before.get_width();
+    uint width = known.get_width();
     uint left = 255;
     uint right = 255;
     for (uint i = 0; i < width; i++) {
-        left = before.read(uint2(i, row)).r > STILL_SURE ? 0 : min(left + 1, 255u);
+        left = known.read(uint2(i, row)).r > STILL_SURE ? 0 : min(left + 1, 255u);
         reach[row * width + i].x = uchar(left);
         uint k = width - 1 - i;
-        right = before.read(uint2(k, row)).r > STILL_SURE ? 0 : min(right + 1, 255u);
+        right = known.read(uint2(k, row)).r > STILL_SURE ? 0 : min(right + 1, 255u);
         reach[row * width + k].y = uchar(right);
     }
 }
 
 // One thread per column.
-kernel void still_down(texture2d<float, access::read> before [[texture(0)]],
+kernel void still_down(texture2d<float, access::read> known [[texture(0)]],
                        device uchar4 *reach [[buffer(1)]],
                        uint column [[thread_position_in_grid]]) {
-    uint width = before.get_width();
-    uint height = before.get_height();
+    uint width = known.get_width();
+    uint height = known.get_height();
     uint above = 255;
     uint below = 255;
     for (uint i = 0; i < height; i++) {
-        above = before.read(uint2(column, i)).r > STILL_SURE ? 0 : min(above + 1, 255u);
+        above = known.read(uint2(column, i)).r > STILL_SURE ? 0 : min(above + 1, 255u);
         reach[i * width + column].z = uchar(above);
         uint k = height - 1 - i;
-        below = before.read(uint2(column, k)).r > STILL_SURE ? 0 : min(below + 1, 255u);
+        below = known.read(uint2(column, k)).r > STILL_SURE ? 0 : min(below + 1, 255u);
         reach[k * width + column].w = uchar(below);
     }
 }
@@ -97,7 +105,7 @@ struct Around {
     float corner;   // how much B changes in the direction in which it changes least: a line does not change along itself, a letter does
     float2 along;   // that direction
     bool opaque;    // whether the four in the middle are as they were
-    bool alike;     // whether all are, but for brighter or darker as a whole
+    bool alike;     // whether all are, but for brighter or darker as a whole, and there is something to be seen
     float less;     // variance of the frame that has less of it
     float more;
     float change;   // and of the change from A to B
@@ -232,6 +240,7 @@ kernel void still_count(texture2d<float> luma_a [[texture(0)]],
     } else if (around.more > 2.0 * STILL_GRAIN) {
         says |= around.change < 0.5 * around.less ? STILL_STAYED : around.change > around.more ? STILL_CHANGED : 0;
     }
+    if (opaque || around.change < STILL_ALIKE * around.less + 2.0 * STILL_GRAIN || (says & STILL_STAYED) != 0) says |= STILL_SAME;
     if (strong && (opaque ? around.corner > STILL_CORNER || known >= STILL_BESIDE
                           : proven && (around.corner > STILL_FAINT || known >= STILL_BESIDE))) {
         // Whatever the vector here says: from one letter to the next one like it fits, too.
@@ -265,6 +274,12 @@ static bool is_between(const device uchar4 *reach, uint2 at, uint width) {
     return max(max(uint(far.x), uint(far.y)), max(uint(far.z), uint(far.w))) <= STILL_BETWEEN;
 }
 
+// Whether a place lies in a bar or the like, with an outline that is known.
+static bool is_within(const device uchar4 *reach, uint2 at, uint width) {
+    uchar4 far = reach[at.y * width + at.x];
+    return is_between(reach, at, width) && min(uint(far.x) + uint(far.y), uint(far.z) + uint(far.w)) <= STILL_NARROW;
+}
+
 // Whether the edge at `p` runs across or down and leads to a corner that stands still, the same in both frames all the way. So do
 // frames and rules around text. The edges of a scene that moves are aslant, or their ends move.
 static bool leads_to_corner(texture2d<float> luma_a, texture2d<float> luma_b, texture2d<float, access::read> said, float2 p) {
@@ -290,8 +305,9 @@ static bool leads_to_corner(texture2d<float> luma_a, texture2d<float> luma_b, te
     return false;
 }
 
-// What is known after a pair. What was known, and what lies between, goes by the most of what is around it there: if something bright
-// passes behind a map, or a symbol changes, the rest is as it was, and the real frame is right.
+// What is known after a pair, and in g for how long a place has been the same, 1 from some pairs on. At the start it has always been.
+// What was known, and what lies between, goes by the most of what is around it there: if something bright passes behind a map, or a
+// symbol changes, the rest is as it was, and the real frame is right.
 kernel void still_settle(texture2d<float> luma_a [[texture(0)]],
                          texture2d<float> luma_b [[texture(1)]],
                          texture2d<float, access::read> before [[texture(2)]],
@@ -301,6 +317,7 @@ kernel void still_settle(texture2d<float> luma_a [[texture(0)]],
                          constant StillInfo &info [[buffer(0)]],
                          uint2 at [[thread_position_in_grid]]) {
     float count = said.read(at).r;
+    float2 was = info.pairs > 0 ? before.read(at).rg : float2(0.0, 1.0);
     uint width = before.get_width();
     if (count < 1.0 && (said_of(said, at) & STILL_EDGE) != 0 && leads_to_corner(luma_a, luma_b, said, float2(at) * 2.0 + 1.0)) {
         count = 1.0;
@@ -318,35 +335,56 @@ kernel void still_settle(texture2d<float> luma_a [[texture(0)]],
             count += STILL_STEP;
         }
     }
-    now.write(float4(saturate(count), 0.0, 0.0, 0.0), at);
+    uint says = said_of(said, at);
+    bool same = (says & STILL_SAME) != 0 || (was.x > STILL_SURE && was.y > STILL_OLD && count > STILL_SURE);
+    // One that says nothing is as old as it was.
+    float age = same ? saturate(was.y + STILL_AGE) : (says & STILL_CHANGED) != 0 ? 0.0 : was.y;
+    now.write(float4(saturate(count), age, 0.0, 0.0), at);
 }
 
-// What the engine must not see of the frames that come next: what stands still, and less and less up to 4 pixels beside it, where the
-// scene moves. And how much of the real frame to take for this pair: the same, and all that the engine has not seen of its two frames
-// (`of_a`, `of_b`), because nothing else is there. Something may have changed only now, such as a symbol.
+// How much of a place stands still, if so many of the 25 places around do, and the nearest of them is so far: all of one that does,
+// and nothing from 4 pixels beside it on, where the scene moves. Beside the end of a stroke there are fewer than on it.
+static float soft_edge(int count, float nearest) {
+    return count < (nearest == 0.0 ? STILL_DENSE : STILL_DENSE - 1) ? 0.0 : saturate(1.0 - 0.5 * nearest);
+}
+
+// What the engine must not see of the frames that come next. And how much of the real frames to take for this pair: what is known and
+// is as it was, and all that the engine has not seen of its two frames (`of_a`, `of_b`), because nothing else is there. It may have
+// changed only now, as symbols do.
 kernel void still_keep(texture2d<float, access::read> now [[texture(0)]],
-                       texture2d<float, access::read> of_a [[texture(1)]],
-                       texture2d<float, access::read> of_b [[texture(2)]],
-                       texture2d<float, access::write> hide [[texture(3)]],
-                       texture2d<float, access::write> keep [[texture(4)]],
+                       texture2d<float, access::read> said [[texture(1)]],
+                       texture2d<float, access::read> of_a [[texture(2)]],
+                       texture2d<float, access::read> of_b [[texture(3)]],
+                       texture2d<float, access::write> hide [[texture(4)]],
+                       texture2d<float, access::write> keep [[texture(5)]],
+                       const device uchar4 *reach [[buffer(1)]],
                        constant StillInfo &info [[buffer(0)]],
                        uint2 at [[thread_position_in_grid]]) {
     int2 end = int2(int(now.get_width()) - 1, int(now.get_height()) - 1);
-    float nearest = 9.0;
-    int count = 0;
+    int olds = 0;
+    int sames = 0;
+    float old_far = 9.0;
+    float same_far = 9.0;
     for (int y = -2; y <= 2; y++) {
         for (int x = -2; x <= 2; x++) {
-            int2 p = clamp(int2(int(at.x) + x, int(at.y) + y), int2(0, 0), end);
-            if (now.read(uint2(p)).r > STILL_SURE) {
-                count++;
-                nearest = min(nearest, float(max(abs(x), abs(y))));
+            uint2 p = uint2(clamp(int2(int(at.x) + x, int(at.y) + y), int2(0, 0), end));
+            float2 known = now.read(p).rg;
+            bool same = (said_of(said, p) & STILL_SAME) != 0;
+            if (known.x <= STILL_SURE && !(same && is_within(reach, p, now.get_width()))) continue;
+            float far = float(max(abs(x), abs(y)));
+            if (known.y > STILL_OLD) {
+                olds++;
+                old_far = min(old_far, far);
+            }
+            if (same) {
+                sames++;
+                same_far = min(same_far, far);
             }
         }
     }
-    // Beside the end of a stroke there are fewer than on it.
-    int enough = nearest == 0.0 ? STILL_DENSE : STILL_DENSE - 1;
-    float some = count < enough ? 0.0 : saturate(1.0 - 0.5 * nearest);
-    hide.write(float4(some), at);
+    float hidden = soft_edge(olds, old_far);
+    hide.write(float4(hidden), at);
+    float some = max(hidden, soft_edge(sames, same_far));
     if (info.pairs > 0) some = max(some, of_b.read(at).r);
     if (info.pairs > 1) some = max(some, of_a.read(at).r);
     keep.write(float4(some), at);

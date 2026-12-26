@@ -1,19 +1,23 @@
 //! Images where Apple's engine alone is too slow. For frames larger than 1080p it makes an image of small copies, which
-//! gets the detail of the real frames. For games of 60 frames per second it only finds the motion.
+//! gets the detail of the real frames. For games of 60 frames per second the real frames are all there is.
 
-use std::sync::mpsc;
+use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use b30_core::settings::MotionQuality;
 use b30_media::{
-    AppleWay, Frame, FrameGen, FrameGenEngine, FrameGenParams, Gpu, Pair, SyntheticScene, Verdict,
-    psnr_luma,
+    AppleWay, Frame, FrameGen, FrameGenEngine, FrameGenParams, Gpu, Pair, Started, SyntheticScene,
+    UpscaleEngine, Upscaler, Verdict, psnr_luma,
 };
 
 const QHD: (u32, u32) = (2560, 1440);
 const UHD: (u32, u32) = (3840, 2160);
 const FHD: (u32, u32) = (1920, 1080);
+/// What the window shows of a picture of 16:9 on the panel of a MacBook Pro, in pixels.
+const PANEL: (u32, u32) = (3600, 2024);
 const DT: f64 = 1.0 / 30.0;
+/// Of the images of a game of 30 frames per second on a panel of 120 Hz.
+const PHASES: [f64; 3] = [0.25, 0.5, 0.75];
 /// So many frames in a row have the HUD before it counts as such.
 const HISTORY: usize = 6;
 
@@ -28,6 +32,14 @@ enum With {
 
 const QUICK: With = With::Base(AppleWay::Quick);
 const CONVERSION: With = With::Base(AppleWay::Conversion);
+
+/// The GPU, and nobody else until the first of both goes. Many sessions of Apple's engines at the same time take so long that they are
+/// given up, and tests run side by side.
+fn alone() -> (MutexGuard<'static, ()>, Gpu) {
+    static ONE: Mutex<()> = Mutex::new(());
+    let one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    (one, Gpu::new().unwrap())
+}
 
 /// A generator that has its engine, or `None` on a Mac that has none.
 fn loaded(
@@ -46,12 +58,19 @@ fn loaded(
         Some(With::Carried) => generator.only_carried().unwrap(),
         None => {}
     }
+    ready(&mut generator, pair);
+    Some(generator)
+}
+
+/// Waits for the engine, which is loaded beside the real frames.
+fn ready(generator: &mut FrameGen, pair: [&Frame; 2]) {
     let started = Instant::now();
     loop {
         let asked = Instant::now();
         let made = generator.begin_pair(pair[0], pair[1], &FrameGenParams::default());
         match made.verdict() {
-            Verdict::Ready => return Some(generator),
+            // The first pair of a scene that moves gets no images.
+            Verdict::Ready | Verdict::PartCut => return,
             Verdict::Loading => assert!(
                 asked.elapsed() < Duration::from_millis(100),
                 "real frames waited {:?} for the engine",
@@ -66,6 +85,28 @@ fn loaded(
         assert!(started.elapsed() < Duration::from_secs(30), "no engine");
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// While the engine loads, the app shows it one frame at a time, as a pair of that frame with itself. If one of those says anything else,
+/// the app takes the engine for loaded and begins to delay frames for images that never come.
+#[test]
+fn a_frame_with_itself_waits_for_the_engine_too() {
+    let (_alone, gpu) = alone();
+    if FrameGenEngine::best() != FrameGenEngine::Apple {
+        println!("this Mac does not have Apple's engine");
+        return;
+    }
+    let [a, b] = slow_pair(&SyntheticScene::new(FHD.0, FHD.1, 4), DT);
+    let params = FrameGenParams::default();
+    let mut generator = FrameGen::new(&gpu, FHD.0, FHD.1, MotionQuality::Seimbang).unwrap();
+    // More of them than make the engine for games of 60 frames per second.
+    let waited =
+        (0..20).all(|_| generator.begin_pair(&a, &a, &params).verdict() == &Verdict::Loading);
+    if generator.begin_pair(&a, &b, &params).verdict() != &Verdict::Loading {
+        println!("the engine was there too early to tell");
+        return;
+    }
+    assert!(waited);
 }
 
 fn finished(generator: &mut FrameGen, pair: &Pair, phase: f32) -> Frame {
@@ -83,6 +124,15 @@ fn last_pair(generator: &mut FrameGen, frames: &[Frame]) -> Pair {
         .map(|two| generator.begin_pair(&two[0], &two[1], &FrameGenParams::default()))
         .last()
         .unwrap()
+}
+
+/// To be looked at, if somebody wants to: written into the folder `OUT`.
+fn keep(frame: &Frame, name: &str) {
+    if let Ok(folder) = std::env::var("OUT") {
+        let (w, h) = frame.size();
+        let bytes = frame.read_nv12().unwrap();
+        std::fs::write(format!("{folder}/{name}-{w}x{h}.nv12"), bytes).unwrap();
+    }
 }
 
 fn mix(a: &Frame, b: &Frame) -> Frame {
@@ -125,20 +175,23 @@ fn through_half_size(frame: &Frame) -> Frame {
 
 #[test]
 fn images_are_where_the_scene_would_be() {
+    // That engine makes only the one in the middle.
     check_phases(QHD, DT, QUICK, &[0.5]);
-    check_phases(QHD, DT, CONVERSION, &[0.25, 0.5, 0.75]);
+    for size in [FHD, QHD] {
+        check_phases(size, DT, CONVERSION, &PHASES);
+    }
 }
 
 #[test]
 fn quick_images_are_where_the_scene_would_be() {
     for size in [FHD, QHD] {
-        check_phases(size, DT / 2.0, With::Carried, &[0.25, 0.5, 0.75]);
+        check_phases(size, DT / 2.0, With::Carried, &PHASES);
     }
 }
 
 /// Images of a pair that lasts `dt` seconds, against what the scene shows at their time.
 fn check_phases(size: (u32, u32), dt: f64, with: With, phases_wanted: &[f64]) {
-    let gpu = Gpu::new().unwrap();
+    let (_alone, gpu) = alone();
     let scene = SyntheticScene::new(size.0, size.1, 4);
     let at = |t: f64| scene.frame(t).unwrap();
     let (a, b) = (at(1.0), at(1.0 + dt));
@@ -147,7 +200,7 @@ fn check_phases(size: (u32, u32), dt: f64, with: With, phases_wanted: &[f64]) {
     };
     let pair = generator.begin_pair(&a, &b, &FrameGenParams::default());
     let mixed = psnr_luma(&mix(&a, &b), &at(1.0 + dt / 2.0)).unwrap();
-    let phases = [0.25, 0.5, 0.75];
+    let phases = PHASES;
     let truths = phases.map(|phase| at(1.0 + dt * phase));
     println!("{size:?}, {with:?}");
     let wanted = phases.into_iter().enumerate();
@@ -164,6 +217,10 @@ fn check_phases(size: (u32, u32), dt: f64, with: With, phases_wanted: &[f64]) {
             );
         }
         assert!(made.pts_ns() >= a.pts_ns() && made.pts_ns() <= b.pts_ns());
+        // The engine takes at least twice as long for one of its images.
+        let waited = pair.timings().apple.image;
+        println!("waited {waited:.2?} for the engine");
+        assert!(with != With::Carried || waited < Duration::from_millis(4));
     }
 }
 
@@ -179,7 +236,7 @@ fn slow_pair(scene: &SyntheticScene, apart: f64) -> [Frame; 2] {
 
 #[test]
 fn a_moving_4k_picture_is_sharper_than_any_1080p_image_could_be() {
-    let gpu = Gpu::new().unwrap();
+    let (_alone, gpu) = alone();
     let scene = SyntheticScene::new(UHD.0, UHD.1, 4);
     let [a, b] = slow_pair(&scene, DT / 4.0);
     let Some(mut generator) = loaded(&gpu, UHD, [&a, &b], CONVERSION) else {
@@ -215,7 +272,7 @@ fn half(frame: &Frame) -> Frame {
 
 #[test]
 fn enlarged_frames_give_the_images_their_detail() {
-    let gpu = Gpu::new().unwrap();
+    let (_alone, gpu) = alone();
     let scene = SyntheticScene::new(UHD.0, UHD.1, 4);
     let large = slow_pair(&scene, DT / 4.0);
     // As if somebody had enlarged them without a fault.
@@ -225,15 +282,8 @@ fn enlarged_frames_give_the_images_their_detail() {
     };
     generator.enlarge_to(UHD).unwrap();
     generator.only_way(AppleWay::Quick).unwrap();
-    let started = Instant::now();
-    let mut pair = loop {
-        let pair = generator.begin_pair(&a, &b, &FrameGenParams::default());
-        if pair.verdict() == &Verdict::Ready {
-            break pair;
-        }
-        assert!(started.elapsed() < Duration::from_secs(30), "no engine");
-        std::thread::sleep(Duration::from_millis(5));
-    };
+    ready(&mut generator, [&a, &b]);
+    let mut pair = generator.begin_pair(&a, &b, &FrameGenParams::default());
     assert!(
         generator.render(&pair, 0.5).is_none(),
         "an image without the enlarged frames"
@@ -247,11 +297,189 @@ fn enlarged_frames_give_the_images_their_detail() {
     assert!(score > most);
 }
 
+/// A frame of this size, whose pixels are the mean of the area that they cover, in each plane.
+fn shrunk(frame: &Frame, (w, h): (u32, u32)) -> Frame {
+    let (across, down) = frame.size();
+    let [across, down, w, h] = [across, down, w, h].map(|n| n as usize);
+    let bytes = frame.read_nv12().unwrap();
+    // Which pixels lie in the place of one, and with what share.
+    let shares = |from: usize, to: usize| -> Vec<Vec<(usize, f64)>> {
+        let step = from as f64 / to as f64;
+        let of = |i: usize| {
+            let (start, end) = (i as f64 * step, (i + 1) as f64 * step);
+            let pixels = start as usize..(end.ceil() as usize).min(from);
+            let share = |k: usize| end.min(k as f64 + 1.0) - start.max(k as f64);
+            pixels.map(|k| (k, share(k) / step)).collect()
+        };
+        (0..to).map(of).collect()
+    };
+    let mut small = Vec::with_capacity(w * h * 3 / 2);
+    // Luma, then chroma, whose two channels alternate.
+    for (from, rows, columns, to_rows, to_columns, step) in [
+        (0, down, across, h, w, 1),
+        (across * down, down / 2, across / 2, h / 2, w / 2, 2),
+    ] {
+        let (rows, columns) = (shares(rows, to_rows), shares(columns, to_columns));
+        for row in &rows {
+            for i in 0..to_columns * step {
+                let column = &columns[i / step];
+                let line = |y: usize| -> f64 {
+                    let at = |x: usize| f64::from(bytes[from + y * across + x * step + i % step]);
+                    column.iter().map(|&(x, share)| share * at(x)).sum()
+                };
+                let sum: f64 = row.iter().map(|&(y, share)| share * line(y)).sum();
+                small.push(sum.round() as u8);
+            }
+        }
+    }
+    let (w, h) = (w as u32, h as u32);
+    Frame::from_nv12(w, h, &small, frame.pts_ns(), frame.arrival_ns()).unwrap()
+}
+
+/// How much luma goes up and down within three pixels, away from the edge of the picture.
+fn finest(frame: &Frame) -> f64 {
+    let (w, h) = frame.size();
+    let (w, h) = (w as usize, h as usize);
+    let bytes = frame.read_nv12().unwrap();
+    let (mut sum, mut count) = (0.0, 0.0);
+    for y in 40..h - 40 {
+        for x in 40..w - 40 {
+            let row = |y: usize| {
+                let from = y * w + x - 1;
+                bytes[from..from + 3]
+                    .iter()
+                    .map(|v| i32::from(*v))
+                    .sum::<i32>()
+            };
+            let mean = row(y - 1) + row(y) + row(y + 1);
+            let off = i32::from(bytes[y * w + x]) * 9 - mean;
+            sum += f64::from(off * off) / 81.0;
+            count += 1.0;
+        }
+    }
+    (sum / count).sqrt()
+}
+
+/// The frames as the app shows them, one after the other.
+fn enlarged(gpu: &Gpu, engine: UpscaleEngine, frames: &[Frame]) -> Vec<Frame> {
+    let mut upscaler = Upscaler::new(gpu, engine, FHD, PANEL).unwrap();
+    let made = frames.iter().map(|frame| {
+        let (send, receive) = mpsc::channel();
+        let started = upscaler.upscale(frame, 50, move |result| send.send(result).unwrap());
+        assert!(!matches!(started, Started::Busy));
+        let result = receive.recv_timeout(Duration::from_secs(5));
+        result.expect("no answer").unwrap().frame
+    });
+    made.collect()
+}
+
+/// Beside images that are softer than the frames around them the picture shimmers, however sharp those are. The frames come out of the
+/// upscaler: the edges of the scene, drawn at this size, are a pixel wide, which no enlarged frame has, and half a pixel further along
+/// nothing can be as sharp.
+#[test]
+fn images_between_enlarged_frames_are_as_sharp_as_those() {
+    let (_alone, gpu) = alone();
+    let scene = SyntheticScene::new(PANEL.0, PANEL.1, 4);
+    let at = |i: f64| shrunk(&scene.frame(1.0 + DT * i).unwrap(), FHD);
+    let small: Vec<Frame> = (0..HISTORY).map(|i| at(i as f64)).collect();
+    let Some(mut generator) = loaded(&gpu, FHD, [&small[0], &small[1]], None) else {
+        return;
+    };
+    generator.enlarge_to(PANEL).unwrap();
+    generator.only_way(AppleWay::Conversion).unwrap();
+    ready(&mut generator, [&small[0], &small[1]]);
+    let mut bad = Vec::new();
+    for engine in [UpscaleEngine::Fast, UpscaleEngine::Detail] {
+        let large = enlarged(&gpu, engine, &small);
+        let mut pair = last_pair(&mut generator, &small);
+        let [a, b] = [HISTORY - 2, HISTORY - 1].map(|i| large[i].clone());
+        pair.enlarge([a.clone(), b.clone()]);
+        let around = finest(&a).midpoint(finest(&b));
+        let real = [&a, &b].map(|frame| frame.read_nv12().unwrap());
+        for phase in PHASES {
+            let made = finished(&mut generator, &pair, phase as f32);
+            // What the app would show if the game had made a frame at this time.
+            let mut row = small[..HISTORY - 1].to_vec();
+            row.push(at(HISTORY as f64 - 2.0 + phase));
+            let truth = enlarged(&gpu, engine, &row).pop().unwrap();
+            let (sharp, best) = (finest(&made) / around, finest(&truth) / around);
+            let score = psnr_luma(&made, &truth).unwrap();
+            let mixed = psnr_luma(&mix(&a, &b), &truth).unwrap();
+            for (frame, name) in [(&a, "a"), (&b, "b"), (&truth, "truth"), (&made, "made")] {
+                keep(frame, &format!("between-{engine:?}-{phase}-{name}"));
+            }
+            let made = made.read_nv12().unwrap();
+            let (mut off, mut count) = (0.0, 0.0);
+            for rect in scene.hud_rects() {
+                for y in rect.y..rect.y + rect.h {
+                    for x in rect.x..rect.x + rect.w {
+                        let i = (y * PANEL.0 + x) as usize;
+                        if real[0][i] == real[1][i] {
+                            off += f64::from(made[i].abs_diff(real[1][i]));
+                            count += 1.0;
+                        }
+                    }
+                }
+            }
+            println!(
+                "{engine:?}, {phase}: {sharp:.3} of the finest detail, the truth {best:.3}, HUD {:.3} steps off, {score:.2} dB, plain mix {mixed:.2}",
+                off / count
+            );
+            if !(0.97..1.03).contains(&sharp) {
+                bad.push((engine, phase));
+            }
+            assert!(count > 5_000.0 && off / count < 1.0);
+            assert!(score > mixed + 3.0);
+        }
+    }
+    assert!(bad.is_empty(), "at {bad:?}");
+}
+
+/// The size that real frames are enlarged to changes while somebody plays, and Apple's engine takes seconds to load.
+#[test]
+fn images_of_another_size_come_from_the_same_engine() {
+    let (_alone, gpu) = alone();
+    let scene = SyntheticScene::new(PANEL.0, PANEL.1, 4);
+    let large = slow_pair(&scene, DT);
+    let truth = scene.frame(1.0 + DT / 2.0).unwrap();
+    let [a, b] = large.each_ref().map(|frame| shrunk(frame, FHD));
+    let Some(mut generator) = loaded(&gpu, FHD, [&a, &b], None) else {
+        return;
+    };
+    for size in [PANEL, FHD, (3024, 1700), FHD] {
+        let started = Instant::now();
+        generator.enlarge_to(size).unwrap();
+        let took = started.elapsed();
+        let of_size = |frame: &Frame| {
+            if size == PANEL {
+                frame.clone()
+            } else {
+                shrunk(frame, size)
+            }
+        };
+        let real = if size == FHD {
+            [a.clone(), b.clone()]
+        } else {
+            large.each_ref().map(of_size)
+        };
+        let mut pair = generator.begin_pair(&a, &b, &FrameGenParams::default());
+        pair.enlarge(real.clone());
+        let made = finished(&mut generator, &pair, 0.5);
+        let truth = of_size(&truth);
+        let score = psnr_luma(&made, &truth).unwrap();
+        let mixed = psnr_luma(&mix(&real[0], &real[1]), &truth).unwrap();
+        println!("{size:?} after {took:?}: {score:.2} dB, plain mix {mixed:.2}");
+        assert_eq!(made.size(), size);
+        assert!(took < Duration::from_millis(5), "{took:?}");
+        assert!(score > mixed + 3.0);
+    }
+}
+
 /// Shade that wanders over moving ground makes a place lighter or darker from one frame to the next. An image in between has the light
 /// of its time, not that of the frame its detail is from.
 #[test]
 fn light_that_changes_is_that_of_the_time_of_the_image() {
-    let gpu = Gpu::new().unwrap();
+    let (_alone, gpu) = alone();
     let (w, h) = (QHD.0 as usize, QHD.1 as usize);
     // Without a period, or it could have moved by one more of them.
     let ground = |x: f64, y: f64| {
@@ -335,7 +563,7 @@ fn a_ball_over_weak_ground() {
 }
 
 fn ball_over(ground: impl Fn(f64, f64) -> f64) {
-    let gpu = Gpu::new().unwrap();
+    let (_alone, gpu) = alone();
     const STEP: f64 = 80.0;
     let scene = |i: f64| {
         let (w, h) = (QHD.0 as usize, QHD.1 as usize);
@@ -361,13 +589,7 @@ fn ball_over(ground: impl Fn(f64, f64) -> f64) {
     for (i, two) in frames.windows(2).enumerate() {
         let pair = generator.begin_pair(&two[0], &two[1], &FrameGenParams::default());
         let image = finished(&mut generator, &pair, 0.5);
-        if let Ok(folder) = std::env::var("OUT") {
-            std::fs::write(
-                format!("{folder}/ball{i}-2560x1440.nv12"),
-                image.read_nv12().unwrap(),
-            )
-            .unwrap();
-        }
+        keep(&image, &format!("ball{i}"));
         let (made, truth) = (bright(&image), bright(&scene(i as f64 + 0.5)));
         let count = truth.iter().filter(|there| **there).count();
         let there = truth.iter().zip(&made).filter(|(t, m)| **t && **m).count();
@@ -421,7 +643,7 @@ fn fine(frame: &Frame) -> Vec<f32> {
 /// carries: curls that neither frame has, which no mean over the picture shows. So its structure is looked for piece by piece.
 #[test]
 fn weak_ground_is_carried_without_curls() {
-    let gpu = Gpu::new().unwrap();
+    let (_alone, gpu) = alone();
     let (w, h) = (QHD.0 as usize, QHD.1 as usize);
     let ground = |i: f64| {
         let (sin, cos) = (0.025 * i).sin_cos();
@@ -440,10 +662,8 @@ fn weak_ground_is_carried_without_curls() {
         let pts = (i * DT * 1e9) as u64;
         Frame::from_nv12(QHD.0, QHD.1, &bytes, pts, pts).unwrap()
     };
-    let frames: Vec<Frame> = (0..3).map(|i| ground(f64::from(i))).collect();
-    let truth = fine(&ground(1.5));
     // Of the pieces of 24 pixels, how many look like nothing that is there within three pixels.
-    let lost = |made: &Frame| {
+    let lost = |made: &Frame, truth: &[f32]| {
         let made = fine(made);
         let (mut lost, mut all) = (0, 0);
         for top in (72..h - 96).step_by(24) {
@@ -468,146 +688,249 @@ fn weak_ground_is_carried_without_curls() {
         }
         100.0 * lost as f64 / all as f64
     };
-    // The low latency engine has no motion to give, so there the hardware's carries the frames.
-    for with in [QUICK, CONVERSION] {
+    // The low latency engine has no motion to give, so there the hardware's carries the frames. A game that is twice as quick
+    // moves half as far.
+    for (with, step) in [(QUICK, 1.0), (CONVERSION, 1.0), (With::Carried, 0.5)] {
+        let frames: Vec<Frame> = (0..3).map(|i| ground(step * f64::from(i))).collect();
         let Some(mut generator) = loaded(&gpu, QHD, [&frames[0], &frames[1]], with) else {
             return;
         };
         let pair = last_pair(&mut generator, &frames);
-        let lost = lost(&finished(&mut generator, &pair, 0.5));
+        let made = finished(&mut generator, &pair, 0.5);
+        let lost = lost(&made, &fine(&ground(1.5 * step)));
         println!("{with:?}: {lost:.2} % of the ground is bent");
         assert!(with == QUICK || lost < 1.0, "{lost:.2} % is bent");
     }
 }
 
+/// Two frames of a place where one thing is gone and another one there, such as a flash, in moving ground. Nothing leads from one to
+/// the other, and pieces of both in the wrong place would look torn. So there is only one of them.
 #[test]
-fn what_stands_still_over_a_moving_picture_is_the_real_one() {
-    let gpu = Gpu::new().unwrap();
-    let scene = SyntheticScene::new(QHD.0, QHD.1, 4);
-    let frames: Vec<Frame> = (0..HISTORY)
-        .map(|i| scene.frame(1.0 + DT * i as f64).unwrap())
-        .collect();
-    let Some(mut generator) = loaded(&gpu, QHD, [&frames[0], &frames[1]], CONVERSION) else {
+fn where_nothing_fits_the_picture_is_not_torn() {
+    let (_alone, gpu) = alone();
+    let (w, h) = (QHD.0 as usize, QHD.1 as usize);
+    let inside = |i: usize, off: usize| {
+        let (x, y) = (i % w, i / w);
+        (900 + off..1500 - off).contains(&x) && (500 + off..900 - off).contains(&y)
+    };
+    let scene = |i: u32| {
+        let mut bytes = vec![128; w * h * 3 / 2];
+        for (at, v) in bytes[..w * h].iter_mut().enumerate() {
+            let (seed, moved) = if inside(at, 0) {
+                (u64::from(i), 0.0)
+            } else {
+                (100, 12.0 * f64::from(i))
+            };
+            let (x, y) = ((at % w) as f64 + moved, (at / w) as f64);
+            *v = (60.0 + 120.0 * grain(x / 17.0, y / 13.0, seed)).round() as u8;
+        }
+        let pts = (f64::from(i) * DT / 2.0 * 1e9) as u64;
+        Frame::from_nv12(QHD.0, QHD.1, &bytes, pts, pts).unwrap()
+    };
+    let frames: Vec<Frame> = (0..3).map(scene).collect();
+    let with = With::Carried;
+    let Some(mut generator) = loaded(&gpu, QHD, [&frames[0], &frames[1]], with) else {
         return;
     };
     let pair = last_pair(&mut generator, &frames);
     let made = finished(&mut generator, &pair, 0.5).read_nv12().unwrap();
-    let real = frames[HISTORY - 1].read_nv12().unwrap();
-    let before = frames[HISTORY - 2].read_nv12().unwrap();
-    let (mut off, mut count) = (0.0, 0.0);
-    for rect in scene.hud_rects() {
-        for y in rect.y..rect.y + rect.h {
-            for x in rect.x..rect.x + rect.w {
-                let i = (y * QHD.0 + x) as usize;
-                // Only the letters and frames themselves, not what moves behind them.
-                if real[i] == before[i] {
-                    off += f64::from(made[i].abs_diff(real[i]));
-                    count += 1.0;
+    let [a, b] = [1, 2].map(|i: usize| frames[i].read_nv12().unwrap());
+    let (mut torn, mut all) = (0, 0);
+    // The motion of the ground reaches a little way in.
+    for i in (0..w * h).filter(|i| inside(*i, 40)) {
+        all += 1;
+        let (least, most) = (a[i].min(b[i]), a[i].max(b[i]));
+        torn += usize::from(made[i] + 6 < least || made[i] > most + 6);
+    }
+    let torn = 100.0 * torn as f64 / all as f64;
+    println!("{torn:.2} % is in neither frame nor between them");
+    assert!(torn < 3.0, "{torn:.2} % is torn");
+}
+
+#[test]
+fn what_stands_still_over_a_moving_picture_is_the_real_one() {
+    let (_alone, gpu) = alone();
+    for (size, with, dt) in [
+        (QHD, CONVERSION, DT),
+        (FHD, CONVERSION, DT),
+        (QHD, With::Carried, DT / 2.0),
+    ] {
+        let scene = SyntheticScene::new(size.0, size.1, 4);
+        let frames: Vec<Frame> = (0..HISTORY)
+            .map(|i| scene.frame(1.0 + dt * i as f64).unwrap())
+            .collect();
+        let Some(mut generator) = loaded(&gpu, size, [&frames[0], &frames[1]], with) else {
+            return;
+        };
+        let pair = last_pair(&mut generator, &frames);
+        let real = frames[HISTORY - 1].read_nv12().unwrap();
+        let before = frames[HISTORY - 2].read_nv12().unwrap();
+        for phase in PHASES {
+            let made = finished(&mut generator, &pair, phase as f32);
+            let made = made.read_nv12().unwrap();
+            let (mut off, mut count) = (0.0, 0.0);
+            for rect in scene.hud_rects() {
+                for y in rect.y..rect.y + rect.h {
+                    for x in rect.x..rect.x + rect.w {
+                        let i = (y * size.0 + x) as usize;
+                        // Only the letters and frames themselves, not what moves behind them.
+                        if real[i] == before[i] {
+                            off += f64::from(made[i].abs_diff(real[i]));
+                            count += 1.0;
+                        }
+                    }
                 }
             }
+            println!(
+                "{size:?}, {with:?}, {phase}: HUD {:.3} steps off on average over {count} pixels",
+                off / count
+            );
+            assert!(count > 5_000.0 && off / count < 1.0);
         }
     }
-    println!(
-        "HUD: {:.3} steps off on average over {count} pixels",
-        off / count
-    );
-    assert!(count > 10_000.0 && off / count < 1.0);
 }
 
 #[test]
 fn the_black_margin_of_a_console_stays_where_it_is() {
-    let gpu = Gpu::new().unwrap();
+    check_edges([11, 8, 11, 6]);
+}
+
+/// The settings of the console can take its margin away.
+#[test]
+fn without_a_margin_the_picture_goes_to_the_edge() {
+    check_edges([0; 4]);
+}
+
+#[test]
+fn the_bars_of_a_film_stay_out_of_the_picture() {
+    check_edges([0, 160, 0, 160]);
+    check_edges([11, 168, 11, 166]);
+}
+
+/// Images of a scene with so many black lines on the left, on top, on the right and at the bottom.
+fn check_edges([left, top, right, bottom]: [usize; 4]) {
+    let (_alone, gpu) = alone();
     let scene = SyntheticScene::new(QHD.0, QHD.1, 4);
-    let [left, top, right, bottom] = [11, 8, 11, 6];
+    let (w, h) = (QHD.0 as usize, QHD.1 as usize);
+    let is_inside = |x, y| x >= left && x < w - right && y >= top && y < h - bottom;
     let framed = |t: f64| {
-        let frame = scene.frame(t).unwrap();
-        let mut bytes = frame.read_nv12().unwrap();
-        let (w, h) = (QHD.0 as usize, QHD.1 as usize);
+        let mut bytes = scene.frame(t).unwrap().read_nv12().unwrap();
         for (i, v) in bytes[..w * h].iter_mut().enumerate() {
-            let (x, y) = (i % w, i / w);
-            let inside = x >= left && x < w - right && y >= top && y < h - bottom;
             // Nothing in the picture is as dark as the margin, so that black inside it can only come from there.
-            *v = if inside { (*v).max(60) } else { 16 };
+            *v = if is_inside(i % w, i / w) {
+                (*v).max(60)
+            } else {
+                16
+            };
         }
         let pts = (t * 1e9) as u64;
         Frame::from_nv12(QHD.0, QHD.1, &bytes, pts, pts).unwrap()
     };
-    let (a, b) = (framed(1.0), framed(1.0 + DT));
-    for phase in [0.25, 0.5, 0.75] {
-        let Some(mut generator) = loaded(&gpu, QHD, [&a, &b], CONVERSION) else {
+    let mut bad = Vec::new();
+    for (with, dt) in [(CONVERSION, DT), (With::Carried, DT / 2.0)] {
+        let (a, b) = (framed(1.0), framed(1.0 + dt));
+        let Some(mut generator) = loaded(&gpu, QHD, [&a, &b], with) else {
             return;
         };
         let pair = generator.begin_pair(&a, &b, &FrameGenParams::default());
-        let made = finished(&mut generator, &pair, phase).read_nv12().unwrap();
-        let (w, h) = (QHD.0 as usize, QHD.1 as usize);
-        let mut dark = Vec::new();
-        for (i, v) in made[..w * h].iter().enumerate() {
-            let (x, y) = (i % w, i / w);
-            let inside = x >= left && x < w - right && y >= top && y < h - bottom;
-            // Further in, letters with a sharp edge can be this dark beside it by themselves.
-            let near = x < left + 32 || x >= w - right - 32 || y < top + 32 || y >= h - bottom - 32;
-            if !inside {
-                assert_eq!(*v, 16, "margin at {x}, {y}");
-            } else if near {
-                dark.extend((*v < 45).then_some((x, y, *v)));
+        for phase in PHASES {
+            let made = finished(&mut generator, &pair, phase as f32);
+            keep(&made, &format!("edges{left}-{top}-{with:?}-{phase}"));
+            keep(
+                &framed(1.0 + dt * phase),
+                &format!("truth{left}-{top}-{with:?}-{phase}"),
+            );
+            let (made, truth) = [made, framed(1.0 + dt * phase)]
+                .map(|frame| frame.read_nv12().unwrap())
+                .into();
+            let (mut dark, mut off, mut count) = (Vec::new(), 0.0, 0.0);
+            for (i, (made, truth)) in made[..w * h].iter().zip(&truth).enumerate() {
+                let (x, y) = (i % w, i / w);
+                if !is_inside(x, y) {
+                    assert_eq!(*made, 16, "margin at {x}, {y}");
+                    continue;
+                }
+                // Further in, letters with a sharp edge can be this dark beside it by themselves.
+                let from_edge = [x - left, y - top, w - right - 1 - x, h - bottom - 1 - y];
+                let from_edge = from_edge.into_iter().min().unwrap();
+                if from_edge < 32 {
+                    dark.extend((*made < 45).then_some((x, y, *made)));
+                }
+                if from_edge < 8 {
+                    off += f64::from(made.abs_diff(*truth));
+                    count += 1.0;
+                }
             }
+            let off = off / count;
+            println!(
+                "{with:?}, {phase}: {} dark pixels along the edge, its outer lines {off:.2} steps off",
+                dark.len()
+            );
+            bad.extend((!dark.is_empty()).then(|| format!("{with:?}, {phase}: {:?}", dark[0])));
         }
-        println!("{phase}: {} dark pixels along the margin", dark.len());
-        assert!(dark.is_empty(), "margin in the picture: {dark:?}");
     }
+    assert!(bad.is_empty(), "margin in the picture: {bad:?}");
 }
 
 #[test]
 fn a_still_picture_comes_back_as_it_was() {
-    let gpu = Gpu::new().unwrap();
+    let (_alone, gpu) = alone();
     let scene = SyntheticScene::new(QHD.0, QHD.1, 4);
     let still = scene.frame(1.0).unwrap();
     let truth = still.read_nv12().unwrap();
     let again = Frame::from_nv12(QHD.0, QHD.1, &truth, 33_000_000, 33_000_000).unwrap();
-    let Some(mut generator) = loaded(&gpu, QHD, [&still, &again], CONVERSION) else {
-        return;
-    };
-    let pair = generator.begin_pair(&still, &again, &FrameGenParams::default());
-    let made = finished(&mut generator, &pair, 0.5).read_nv12().unwrap();
-    let (luma, chroma) = truth.split_at((QHD.0 * QHD.1) as usize);
-    let (made_luma, made_chroma) = made.split_at(luma.len());
-    let mean = [(luma, made_luma), (chroma, made_chroma)].map(|(truth, made)| {
-        let off = truth
-            .iter()
-            .zip(made)
-            .map(|(a, b)| u64::from(a.abs_diff(*b)));
-        off.sum::<u64>() as f64 / truth.len() as f64
-    });
-    println!("mean difference of luma and colour: {mean:.3?} steps");
-    assert!(mean[0] < 1.0 && mean[1] < 1.0, "{mean:.3?}");
+    for with in [CONVERSION, With::Carried] {
+        let Some(mut generator) = loaded(&gpu, QHD, [&still, &again], with) else {
+            return;
+        };
+        let pair = generator.begin_pair(&still, &again, &FrameGenParams::default());
+        let made = finished(&mut generator, &pair, 0.5).read_nv12().unwrap();
+        let (luma, chroma) = truth.split_at((QHD.0 * QHD.1) as usize);
+        let (made_luma, made_chroma) = made.split_at(luma.len());
+        let mean = [(luma, made_luma), (chroma, made_chroma)].map(|(truth, made)| {
+            let off = truth
+                .iter()
+                .zip(made)
+                .map(|(a, b)| u64::from(a.abs_diff(*b)));
+            off.sum::<u64>() as f64 / truth.len() as f64
+        });
+        println!("{with:?}: mean difference of luma and colour {mean:.3?} steps");
+        assert!(mean[0] < 1.0 && mean[1] < 1.0, "{mean:.3?}");
+    }
 }
 
+/// The first pair after the cut has none either, because nobody knows yet what stands still in front of the new scene.
 #[test]
-fn no_image_crosses_a_cut_and_the_next_pair_is_clean() {
-    let gpu = Gpu::new().unwrap();
+fn no_image_crosses_a_cut_and_then_they_are_clean() {
+    let (_alone, gpu) = alone();
     let scene = SyntheticScene::new(QHD.0, QHD.1, 4);
     let after = SyntheticScene::new(QHD.0, QHD.1, 9);
     let before = scene.frame(1.0).unwrap();
-    let [a, b] = [2.0, 2.0 + DT].map(|t| after.frame(t).unwrap());
-    let Some(mut generator) = loaded(&gpu, QHD, [&a, &b], CONVERSION) else {
-        return;
-    };
-    let params = FrameGenParams::default();
-    let cut = generator.begin_pair(&before, &a, &params);
-    println!("across the cut: {:?}", cut.verdict());
-    assert!(generator.render(&cut, 0.5).is_none(), "{:?}", cut.verdict());
-    let pair = generator.begin_pair(&a, &b, &params);
-    let made = finished(&mut generator, &pair, 0.5);
-    let truth = after.frame(2.0 + DT / 2.0).unwrap();
-    let score = psnr_luma(&made, &truth).unwrap();
-    let mixed = psnr_luma(&mix(&a, &b), &truth).unwrap();
-    println!("after the cut: {score:.2} dB, plain mix {mixed:.2}");
-    assert!(score > mixed + 3.0);
+    for (with, dt) in [(CONVERSION, DT), (With::Carried, DT / 2.0)] {
+        let [first, a, b] = [2.0 - dt, 2.0, 2.0 + dt].map(|t| after.frame(t).unwrap());
+        let Some(mut generator) = loaded(&gpu, QHD, [&a, &b], with) else {
+            return;
+        };
+        let params = FrameGenParams::default();
+        let cut = generator.begin_pair(&before, &first, &params);
+        println!("{with:?}, across the cut: {:?}", cut.verdict());
+        assert!(generator.render(&cut, 0.5).is_none(), "{:?}", cut.verdict());
+        let new = generator.begin_pair(&first, &a, &params);
+        assert_eq!(new.verdict(), &Verdict::PartCut);
+        assert!(generator.render(&new, 0.5).is_none());
+        let pair = generator.begin_pair(&a, &b, &params);
+        let made = finished(&mut generator, &pair, 0.5);
+        let truth = after.frame(2.0 + dt / 2.0).unwrap();
+        let score = psnr_luma(&made, &truth).unwrap();
+        let mixed = psnr_luma(&mix(&a, &b), &truth).unwrap();
+        println!("after the cut: {score:.2} dB, plain mix {mixed:.2}");
+        assert!(score > mixed + 3.0);
+    }
 }
 
 #[test]
 fn strength_zero_is_the_nearest_real_frame() {
-    let gpu = Gpu::new().unwrap();
+    let (_alone, gpu) = alone();
     let scene = SyntheticScene::new(QHD.0, QHD.1, 4);
     let (a, b) = (scene.frame(1.0).unwrap(), scene.frame(1.0 + DT).unwrap());
     let params = FrameGenParams {
@@ -619,10 +942,9 @@ fn strength_zero_is_the_nearest_real_frame() {
             return;
         };
         let pair = generator.begin_pair(&a, &b, &params);
-        for (phase, real) in [(0.25, &a), (0.5, &a), (0.75, &b)] {
-            if with == QUICK && phase != 0.5 {
-                continue;
-            }
+        let all = [(0.5, &a), (0.25, &a), (0.75, &b)];
+        // That engine makes only the one in the middle.
+        for &(phase, real) in &all[..if with == QUICK { 1 } else { 3 }] {
             let made = finished(&mut generator, &pair, phase);
             let same = made.read_nv12().unwrap() == real.read_nv12().unwrap();
             assert!(same, "{with:?}, at {phase}");
@@ -632,7 +954,7 @@ fn strength_zero_is_the_nearest_real_frame() {
 
 #[test]
 fn a_game_of_60_frames_takes_the_quick_way_by_itself() {
-    let gpu = Gpu::new().unwrap();
+    let (_alone, gpu) = alone();
     let scene = SyntheticScene::new(QHD.0, QHD.1, 4);
     let frames: Vec<Frame> = (0..9)
         .map(|i| scene.frame(1.0 + DT / 2.0 * f64::from(i)).unwrap())
@@ -643,9 +965,13 @@ fn a_game_of_60_frames_takes_the_quick_way_by_itself() {
     let started = Instant::now();
     loop {
         let pair = last_pair(&mut generator, &frames);
-        let made = finished(&mut generator, &pair, 0.5);
+        // The last pair of the first round is the first one for that way, which knows nothing of the scene yet.
+        let known = pair.verdict() != &Verdict::PartCut;
+        let made = known.then(|| finished(&mut generator, &pair, 0.5));
         // Only the engine's own images take longer than this.
-        if pair.timings().apple.image < Duration::from_millis(1) {
+        if let Some(made) = made
+            && pair.timings().apple.image < Duration::from_millis(1)
+        {
             let truth = scene.frame(1.0 + DT / 2.0 * 7.5).unwrap();
             let score = psnr_luma(&made, &truth).unwrap();
             let mixed = psnr_luma(&mix(&frames[7], &frames[8]), &truth).unwrap();
@@ -706,7 +1032,7 @@ fn settled(gpu: &Gpu) -> f64 {
 
 #[test]
 fn the_detail_costs_little_memory_and_all_of_it_comes_back() {
-    let gpu = Gpu::new().unwrap();
+    let (_alone, gpu) = alone();
     let frames = |(w, h): (u32, u32)| -> Vec<Frame> {
         let scene = SyntheticScene::new(w, h, 4);
         let at = |i: i32| scene.frame(1.0 + DT * f64::from(i)).unwrap();
@@ -741,6 +1067,80 @@ fn the_detail_costs_little_memory_and_all_of_it_comes_back() {
     }
     let left = settled(&gpu) - between;
     println!("{left:.1} MB left after {ROUNDS} more");
-    assert!(all - engine < 50.0, "4K costs too much on top of 1080p");
+    // The image in 4K takes 12.4 MB, three copies of real frames 9.3, what is between across and down 6.2, and what the detail is found
+    // with 22.5: 50.4, measured 50 to 51. It was 40 before each cell was looked for in both real frames, which gives an image 0.97 of
+    // their finest detail instead of 0.82.
+    assert!(all - engine < 55.0, "4K costs too much on top of 1080p");
     assert!(left < 20.0, "memory did not come back");
+}
+
+/// Discs with a weak pattern, before ground that goes another way. Between the two there is no motion that fits, and texture that comes
+/// from the wrong place shows as black and white scribbles, stronger than anything that is there. At 1080p, where the image is
+/// Apple's and only gets the texture of the real frames.
+#[test]
+fn things_that_move_apart_have_no_scribbles_between_them() {
+    let (_alone, gpu) = alone();
+    let (w, h) = (FHD.0 as usize, FHD.1 as usize);
+    let scene = |i: f64| {
+        let mut bytes = vec![128; w * h * 3 / 2];
+        for (at, v) in bytes[..w * h].iter_mut().enumerate() {
+            let (x, y) = ((at % w) as f64, (at / w) as f64);
+            let below = y + 5000.0 - 24.0 * i;
+            let ground = 58.0
+                + 24.0 * grain(x / 5.0, below / 15.0, 1)
+                + 40.0 * grain(x / 60.0, below / 90.0, 2);
+            let along = x + 5000.0 + 10.0 * i;
+            let from_middle = (along % 120.0 - 60.0).hypot(y % 120.0 - 60.0);
+            let share = (30.0 - from_middle).clamp(0.0, 1.0);
+            let disc = 160.0
+                + 10.0 * grain(along / 5.0, y / 5.0, 3)
+                + 10.0 * grain(along / 5.0, y / 5.0, 4)
+                + 30.0 * grain(along / 70.0, y / 70.0, 5);
+            *v = (ground * (1.0 - share) + disc * share).round() as u8;
+        }
+        let pts = (i * DT * 1e9) as u64;
+        Frame::from_nv12(FHD.0, FHD.1, &bytes, pts, pts).unwrap()
+    };
+    // By how much each pixel is off the mean of the 5x5 around it.
+    let sharp = |frame: &Frame| {
+        let bytes = frame.read_nv12().unwrap();
+        let mut out = vec![0.0; w * h];
+        for y in 2..h - 2 {
+            for x in 2..w - 2 {
+                let row = |y: usize| {
+                    let row = &bytes[y * w + x - 2..=y * w + x + 2];
+                    row.iter().map(|v| f32::from(*v)).sum::<f32>()
+                };
+                let sum: f32 = (y - 2..=y + 2).map(row).sum();
+                out[y * w + x] = (f32::from(bytes[y * w + x]) - sum / 25.0).abs();
+            }
+        }
+        out
+    };
+    let frames: Vec<Frame> = (0..3).map(|i| scene(f64::from(i))).collect();
+    let Some(mut generator) = loaded(&gpu, FHD, [&frames[0], &frames[1]], CONVERSION) else {
+        return;
+    };
+    let pair = last_pair(&mut generator, &frames);
+    let mut scribbled = 0;
+    for phase in PHASES {
+        let made = finished(&mut generator, &pair, phase as f32);
+        keep(&made, &format!("apart{phase}"));
+        let (made, truth) = (sharp(&made), sharp(&scene(1.0 + phase)));
+        let mut count = 0;
+        for y in 40..h - 40 {
+            for x in 40..w - 40 {
+                // Something as strong within three pixels excuses it.
+                let near = |y: usize| truth[y * w + x - 3..=y * w + x + 3].iter();
+                let most = (y - 3..=y + 3)
+                    .flat_map(near)
+                    .fold(0.0, |a: f32, b| a.max(*b));
+                count += usize::from(made[y * w + x] > most + 18.0);
+            }
+        }
+        println!("{phase}: {count} pixels stand out that do not in the scene");
+        scribbled += count;
+    }
+    // 1189 while the texture came along vectors between those of two things, and 248 since it does not.
+    assert!(scribbled < 500, "{scribbled} pixels of scribbles");
 }

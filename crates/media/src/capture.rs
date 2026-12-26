@@ -2,6 +2,7 @@
 //!
 //! Only external devices are ever listed or opened, so the Mac's own camera and an iPhone cannot be.
 
+use std::mem::ManuallyDrop;
 use std::panic::AssertUnwindSafe;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -33,6 +34,7 @@ use crate::change::{ChangeMeter, FrameSample};
 use crate::frame::Frame;
 use crate::guard;
 use crate::levels::LevelMeter;
+use crate::meter::Transports;
 use crate::modes::CaptureMode;
 
 /// CoreAudio's transport code for USB, which AVFoundation uses as well.
@@ -230,6 +232,8 @@ pub struct CaptureStats {
     pub delivered: u64,
     /// Those among them whose picture the card damaged, see [`FrameSample::damaged`].
     pub damaged: u64,
+    /// Those that took more than 12 ms longer than usual from the card to here, see [`Totals::tardy`](crate::Totals::tardy).
+    pub tardy: u64,
     /// Frames the system dropped because the one before was still being handled.
     pub dropped: u64,
     /// Frames that could not be used, for example without a picture.
@@ -242,8 +246,9 @@ pub struct CaptureStats {
 /// the device, so do not drop it from inside the receiver of its frames.
 pub struct Capture {
     device: Retained<AVCaptureDevice>,
-    session: Retained<AVCaptureSession>,
-    output: Retained<AVCaptureVideoDataOutput>,
+    // `drop` lets go of these two, inside a pool.
+    session: ManuallyDrop<Retained<AVCaptureSession>>,
+    output: ManuallyDrop<Retained<AVCaptureVideoDataOutput>>,
     // AVFoundation does not retain it, so it must live until `drop` has unset it and drained the queue.
     receiver: Retained<Receiver>,
     queue: DispatchRetained<DispatchQueue>,
@@ -302,8 +307,8 @@ impl Capture {
                 .find(|d| unsafe { d.uniqueID() }.to_string() == id)
                 .ok_or(MediaError::DeviceGone)?;
             let handling = Handling {
-                meter: ChangeMeter::new(m.nominal_fps()),
-                levels: LevelMeter::new(m.compressed),
+                eyes: Eyes::new(m),
+                transports: Transports::new(),
                 on_frame: Box::new(on_frame),
             };
             let mut capture = caught(|| {
@@ -312,9 +317,9 @@ impl Capture {
                 Ok(Capture {
                     device,
                     // SAFETY: plain constructors.
-                    session: unsafe { AVCaptureSession::new() },
+                    session: ManuallyDrop::new(unsafe { AVCaptureSession::new() }),
                     // SAFETY: as above.
-                    output: unsafe { AVCaptureVideoDataOutput::new() },
+                    output: ManuallyDrop::new(unsafe { AVCaptureVideoDataOutput::new() }),
                     receiver: Receiver::new(handling),
                     queue: DispatchQueue::new("bye30fps.capture", Some(&attributes)),
                     observer: None,
@@ -446,6 +451,7 @@ impl Capture {
         CaptureStats {
             delivered: counters.delivered.load(Relaxed),
             damaged: counters.damaged.load(Relaxed),
+            tardy: counters.tardy.load(Relaxed),
             dropped: counters.dropped.load(Relaxed),
             unusable: counters.unusable.load(Relaxed),
             panicked: counters.panicked.load(Relaxed),
@@ -462,6 +468,13 @@ impl Capture {
     /// of its own and may have overruled us.
     pub fn mismatch(&self, asked: &CaptureMode) -> Option<MediaError> {
         check_mode(asked, self.active_mode()).err()
+    }
+
+    /// Whether macOS stands ready to draw balloons and the like into the pictures, as it does for any camera in modes that it
+    /// can do that in. Then it has loaded what that takes into this process.
+    pub fn can_react(&self) -> bool {
+        // SAFETY: a plain property.
+        unsafe { self.device.canPerformReactionEffects() }
     }
 
     /// The mode the device says it is in. Its rate is not finite if the device does not tell.
@@ -516,16 +529,54 @@ impl Drop for Capture {
                     Ok(())
                 });
             }
+            // A session leaves something in the pool when it goes. The thread that opens and closes captures lives as long as
+            // the app, so outside of a pool that would stay: 1.5 KB each time.
+            // SAFETY: nothing uses them after this.
+            unsafe {
+                ManuallyDrop::drop(&mut self.output);
+                ManuallyDrop::drop(&mut self.session);
+            }
         });
     }
 }
 
 pub(crate) type OnFrame = Box<dyn FnMut(Frame, &FrameSample) + Send>;
 
-/// What the capture queue works with.
-struct Handling {
+/// Looks at every frame of one capture before it is handed on.
+pub(crate) struct Eyes {
     meter: ChangeMeter,
     levels: LevelMeter,
+}
+
+impl Eyes {
+    pub(crate) fn new(m: &CaptureMode) -> Eyes {
+        Eyes {
+            meter: ChangeMeter::new(m.nominal_fps()),
+            levels: LevelMeter::new(m.compressed),
+        }
+    }
+
+    /// The frame with its levels, and what there is to say about it.
+    pub(crate) fn see(&mut self, frame: Frame) -> Result<(Frame, FrameSample), MediaError> {
+        // What is black goes by the levels. A picture that is all black says nothing about them, so what is known of them before
+        // is right for it.
+        let before = self.levels.expect(frame.arrival_ns());
+        let frame = frame.with_levels(before);
+        let sample = self.meter.measure(&frame)?;
+        let levels = self.levels.watch(&frame, &sample)?;
+        let frame = if levels == before {
+            frame
+        } else {
+            frame.with_levels(levels)
+        };
+        Ok((frame, sample))
+    }
+}
+
+/// What the capture queue works with.
+struct Handling {
+    eyes: Eyes,
+    transports: Transports,
     on_frame: OnFrame,
 }
 
@@ -533,6 +584,7 @@ struct Handling {
 struct Counters {
     delivered: AtomicU64,
     damaged: AtomicU64,
+    tardy: AtomicU64,
     dropped: AtomicU64,
     unusable: AtomicU64,
     panicked: AtomicU64,
@@ -585,7 +637,11 @@ define_class!(
             sample: &CMSampleBuffer,
             _connection: &AVCaptureConnection,
         ) {
-            self.handle(sample, now_ns());
+            let arrival_ns = now_ns();
+            #[cfg(feature = "measure")]
+            crate::threads::capturing(|| self.handle(sample, arrival_ns));
+            #[cfg(not(feature = "measure"))]
+            self.handle(sample, arrival_ns);
         }
 
         #[unsafe(method(captureOutput:didDropSampleBuffer:fromConnection:))]
@@ -656,13 +712,16 @@ impl Receiver {
             .handling
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let mut measured = handling.meter.measure(&frame)?;
+        let (frame, mut measured) = handling.eyes.see(frame)?;
         if measured.damaged {
             self.ivars().counters.damaged.fetch_add(1, Relaxed);
         }
         measured.transport_ns = stamp_ns.map(|ns| arrival_ns.saturating_sub(ns));
-        let levels = handling.levels.watch(&frame, &measured)?;
-        let frame = frame.with_levels(levels);
+        if let Some(ns) = measured.transport_ns {
+            handling.transports.add(ns);
+            let tardy = handling.transports.tardy;
+            self.ivars().counters.tardy.store(tardy, Relaxed);
+        }
         (handling.on_frame)(frame, &measured);
         Ok(())
     }
@@ -947,6 +1006,14 @@ mod tests {
     use super::*;
     use crate::Levels;
 
+    const MODE: CaptureMode = CaptureMode {
+        width: 1920,
+        height: 1080,
+        fps: 60.0,
+        fourcc: 0,
+        compressed: false,
+    };
+
     #[test]
     fn mjpeg_that_the_system_decodes_counts_as_compressed() {
         let description = |fourcc: &[u8; 4], from: Option<&[u8; 4]>| {
@@ -1129,8 +1196,8 @@ mod tests {
     fn frames_keep_their_times_and_a_panic_costs_one_frame() {
         let (sender, frames) = std::sync::mpsc::channel();
         let receiver = Receiver::new(Handling {
-            meter: ChangeMeter::new(60),
-            levels: LevelMeter::new(false),
+            eyes: Eyes::new(&MODE),
+            transports: Transports::new(),
             on_frame: Box::new(move |frame, sample| {
                 assert!(sample.luma < 200.0, "a bug in the receiver");
                 sender
@@ -1174,8 +1241,8 @@ mod tests {
         for (compressed, expected) in [(false, Levels::Video), (true, Levels::Squeezed)] {
             let (sender, frames) = std::sync::mpsc::channel();
             let receiver = Receiver::new(Handling {
-                meter: ChangeMeter::new(60),
-                levels: LevelMeter::new(compressed),
+                eyes: Eyes::new(&CaptureMode { compressed, ..MODE }),
+                transports: Transports::new(),
                 on_frame: Box::new(move |frame, _| sender.send(frame.levels()).unwrap()),
             });
             // SAFETY: a plain constructor.
@@ -1187,8 +1254,8 @@ mod tests {
     #[test]
     fn unusable_frames_are_explained_until_a_good_one() {
         let receiver = Receiver::new(Handling {
-            meter: ChangeMeter::new(60),
-            levels: LevelMeter::new(false),
+            eyes: Eyes::new(&MODE),
+            transports: Transports::new(),
             on_frame: Box::new(|_, _| ()),
         });
         // SAFETY: a plain constructor.

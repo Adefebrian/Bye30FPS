@@ -11,8 +11,12 @@ use b30_media::{
     UpscaleEngine, Upscaled, Upscaler, Verdict, psnr_luma,
 };
 
+use crate::memory::Memory;
+
 /// Frames that came further apart than this are not neighbours, in microseconds.
 const NEIGHBOURS: u64 = 52_000;
+/// How often a burst is played back and forth before its warm pictures.
+const WARM: usize = 2;
 /// Loading Apple's engine for a size that this Mac has never seen takes up to 9 seconds.
 const PATIENCE: Duration = Duration::from_secs(20);
 
@@ -27,9 +31,13 @@ pub struct Options {
     out: Option<PathBuf>,
     /// How wide Apple's image is at most, with the detail of the real frames on top of it.
     base: Option<u32>,
+    /// Only the image in the middle is Apple's, and the others are moved real frames.
+    carries_beside: bool,
     /// The real frames are enlarged to this size by this engine, and give the images their detail.
     enlarged: Option<(u32, u32)>,
     by: UpscaleEngine,
+    /// Or they are read from this folder, where they have the same times in their names.
+    large: Option<PathBuf>,
     /// Frames per second of the game. The recorded ones had 30, and played faster they stay as far apart as they are.
     fps: u32,
 }
@@ -47,8 +55,10 @@ impl Options {
             way: None,
             out: None,
             base: None,
+            carries_beside: false,
             enlarged: None,
             by: UpscaleEngine::Neural,
+            large: None,
             fps: 30,
         };
         for option in rest.chunks(2) {
@@ -70,11 +80,14 @@ impl Options {
                 ["--way", "quick"] => options.way = Some(AppleWay::Quick),
                 ["--way", "conversion"] => options.way = Some(AppleWay::Conversion),
                 ["--base", width] => options.base = width.parse().ok(),
+                ["--based", "all"] => options.carries_beside = false,
+                ["--based", "middle"] => options.carries_beside = true,
                 ["--enlarge", size] => {
                     let size = size.split_once('x');
                     options.enlarged =
                         size.and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
                 }
+                ["--enlarged", folder] => options.large = Some(folder.into()),
                 ["--by", "neural"] => options.by = UpscaleEngine::Neural,
                 ["--by", "fast"] => options.by = UpscaleEngine::Fast,
                 ["--out", folder] => options.out = Some(folder.into()),
@@ -112,7 +125,6 @@ impl Recorded {
 /// Enlarges real frames while the generator already works on them.
 struct Enlarger {
     upscaler: Upscaler,
-    size: (u32, u32),
 }
 
 /// In the middle both engines are closest to the original.
@@ -139,7 +151,8 @@ fn enlarged(waiting: &Receiver<Result<Upscaled, MediaError>>) -> Result<Upscaled
 }
 
 pub fn run(options: &Options) -> Result<(), MediaError> {
-    let mut frames = read(&options.folder, 30.0 / f64::from(options.fps))?;
+    let pace = 30.0 / f64::from(options.fps);
+    let mut frames = read(&options.folder, pace)?;
     let Some(first) = frames.first() else {
         println!("no frames named real-TIME-...-WxH.nv12 in this folder");
         return Ok(());
@@ -149,7 +162,7 @@ pub fn run(options: &Options) -> Result<(), MediaError> {
     let mut enlarger = None;
     if let Some(size) = options.enlarged {
         let upscaler = Upscaler::new(&gpu, options.by, (w, h), size)?;
-        let mut new = Enlarger { upscaler, size };
+        let mut new = Enlarger { upscaler };
         for one in &mut frames {
             one.enlarged = Some(enlarged(&new.start(&one.frame))?.frame);
         }
@@ -158,6 +171,19 @@ pub fn run(options: &Options) -> Result<(), MediaError> {
         }
         enlarger = Some(new);
     }
+    let mut size = options.enlarged;
+    if let Some(folder) = &options.large {
+        let large = read(folder, pace)?;
+        for one in &mut frames {
+            let same = large.iter().find(|large| large.at == one.at);
+            one.enlarged = same.map(|large| large.frame.clone());
+            if one.enlarged.is_none() {
+                println!("no enlarged frame of {}", one.at);
+                return Ok(());
+            }
+        }
+        size = large.first().map(|large| large.frame.size());
+    }
     println!("before: {:.0} MB", footprint());
     let started = Instant::now();
     let quality = MotionQuality::Seimbang;
@@ -165,11 +191,13 @@ pub fn run(options: &Options) -> Result<(), MediaError> {
     if options.carried {
         generator.only_carried()?;
     }
-    let size = enlarger.as_ref().map(|enlarger| enlarger.size);
     if let Some(base) = options.base {
         generator.only_base(size.unwrap_or((w, h)), base)?;
     } else if let Some(size) = size {
         generator.enlarge_to(size)?;
+    }
+    if options.carries_beside {
+        generator.carry_beside();
     }
     if let Some(way) = options.way {
         generator.only_way(way)?;
@@ -179,13 +207,8 @@ pub fn run(options: &Options) -> Result<(), MediaError> {
         limit: MotionLimit::TanpaBatas,
         ..FrameGenParams::default()
     };
-    while loads(&mut generator, &frames, &params) {
-        if started.elapsed() > PATIENCE {
-            println!("the engine never came");
-            return Ok(());
-        }
-        std::thread::sleep(options.frame());
-    }
+    let played: Vec<Frame> = frames.iter().map(|one| one.frame.clone()).collect();
+    wait_for(&mut generator, &played, &params)?;
     println!(
         "{w}x{h}, {:?}: made in {:.0} ms, first pair after {:.0} ms, {:.0} MB",
         options.engine,
@@ -195,7 +218,8 @@ pub fn run(options: &Options) -> Result<(), MediaError> {
     );
     leave_out(&gpu, &mut generator, &frames, &params, options)?;
     if options.out.is_some() {
-        pictures(&mut generator, &frames, &params, options)?;
+        pictures(&mut generator, &frames, &params, options, 0)?;
+        pictures(&mut generator, &frames, &params, options, WARM)?;
     }
     paced(
         &gpu,
@@ -216,10 +240,25 @@ fn begun(generator: &mut FrameGen, a: &Recorded, b: &Recorded, params: &FrameGen
     pair
 }
 
-fn loads(generator: &mut FrameGen, frames: &[Recorded], params: &FrameGenParams) -> bool {
-    let last = &frames[frames.len() - 1].frame;
-    let pair = generator.begin_pair(&frames[frames.len() - 2].frame, last, params);
-    pair.verdict() == &Verdict::Loading
+/// Returns when the engine of a generator is loaded.
+pub fn wait_for(
+    generator: &mut FrameGen,
+    frames: &[Frame],
+    params: &FrameGenParams,
+) -> Result<(), MediaError> {
+    let started = Instant::now();
+    let [.., a, b] = frames else {
+        return Err(MediaError::Create(
+            "pair of frames: fewer than two in the folder",
+        ));
+    };
+    while generator.begin_pair(a, b, params).verdict() == &Verdict::Loading {
+        if started.elapsed() > PATIENCE {
+            return Err(MediaError::Timeout("frame generation"));
+        }
+        std::thread::sleep(Duration::from_millis(33));
+    }
+    Ok(())
 }
 
 /// Makes every middle frame of three from the other two.
@@ -237,7 +276,11 @@ fn leave_out(
         if !neighbours(three) {
             continue;
         }
-        let pair = begun(generator, &three[0], &three[2], params);
+        let mut pair = begun(generator, &three[0], &three[2], params);
+        if pair.verdict() == &Verdict::PartCut {
+            // The first pair of a scene gets no images.
+            pair = begun(generator, &three[0], &three[2], params);
+        }
         let [a, truth, b] = [0, 1, 2].map(|k| three[k].shown());
         let Some((image, _)) = finished(generator, &pair, 0.5) else {
             println!("  {:2}: none, {:?}", i + 1, pair.verdict());
@@ -267,20 +310,40 @@ fn leave_out(
     Ok(())
 }
 
-/// All images between neighbours, for the eye.
+/// All images between neighbours, for the eye. A burst begins like a scene after a cut, or after it was played back and forth some
+/// times, as if the player had been there for a while.
 fn pictures(
     generator: &mut FrameGen,
     frames: &[Recorded],
     params: &FrameGenParams,
     options: &Options,
+    before: usize,
 ) -> Result<(), MediaError> {
-    let pairs = frames.windows(2).filter(|two| neighbours(two));
-    for (i, two) in pairs.enumerate() {
-        let pair = begun(generator, &two[0], &two[1], params);
-        for k in 1..=options.images {
-            if let Some((image, _)) = finished(generator, &pair, options.phase(k)) {
-                save(options, &format!("pair{i:02}-{k}"), &image)?;
+    let name = if before == 0 { "pair" } else { "warm" };
+    let mut count = 0;
+    for burst in frames.chunk_by(|a, b| b.at - a.at < NEIGHBOURS) {
+        let there = burst.windows(2).map(|two| [&two[0], &two[1]]);
+        let back = burst.windows(2).rev().map(|two| [&two[1], &two[0]]);
+        for _ in 0..before {
+            for [a, b] in there.clone().chain(back.clone()) {
+                let pair = begun(generator, a, b, params);
+                finished(generator, &pair, 0.5);
             }
+        }
+        for [a, b] in there {
+            let pair = begun(generator, a, b, params);
+            for k in 1..=options.images {
+                let phase = options.phase(k);
+                let image = finished(generator, &pair, phase).map(|(image, _)| image);
+                if image.is_none() {
+                    println!("{name}{count:02}: no image, {:?}", pair.verdict());
+                }
+                // What the screen shows then.
+                let nearer = if phase > 0.5 { b } else { a };
+                let shown = image.unwrap_or_else(|| nearer.shown().clone());
+                save(options, &format!("{name}{count:02}-{k}"), &shown)?;
+            }
+            count += 1;
         }
     }
     Ok(())
@@ -342,21 +405,24 @@ fn paced(
                 let b = enlarged(waiting)?;
                 (large, on_engine) = (begun.elapsed(), b.neural);
                 pair.enlarge([a.clone(), b.frame]);
+            } else if let (Some(a), Some(b)) = (&a.enlarged, &b.enlarged) {
+                pair.enlarge([a.clone(), b.clone()]);
             }
             let mut done = Vec::new();
             let mut first = Duration::ZERO;
             let mut alone = Duration::ZERO;
+            // One after the other without waiting for any of them, like the app.
+            let mut waiting = Vec::new();
             for k in 1..=options.images {
-                match finished(generator, &pair, options.phase(k)) {
-                    Some((_, at)) => {
-                        done.push(at - begun);
-                        alone = at - started;
-                    }
-                    None => break,
-                }
-                if k == 1 {
-                    first = pair.timings().apple.image;
-                }
+                waiting.extend(started_image(generator, &pair, options.phase(k)));
+                first = first.max(pair.timings().apple.image);
+            }
+            for image in waiting {
+                let Some((_, at)) = finished_image(&image) else {
+                    break;
+                };
+                done.push(at - begun);
+                alone = at - started;
             }
             most = most.max(footprint());
             let Some(last) = done.last() else {
@@ -419,13 +485,24 @@ fn paced(
     Ok(())
 }
 
-/// The image when it is complete, and when that was.
-fn finished(generator: &mut FrameGen, pair: &Pair, phase: f32) -> Option<(Frame, Instant)> {
+/// An image that the GPU may still be at work on, and when it was complete.
+type Coming = Receiver<(Frame, Instant, Result<Duration, MediaError>)>;
+
+fn started_image(generator: &mut FrameGen, pair: &Pair, phase: f32) -> Option<Coming> {
     let (send, receive) = channel();
     generator.render_then(pair, phase, move |frame, result| {
         _ = send.send((frame, Instant::now(), result));
     })?;
-    let (frame, at, result) = receive.recv().ok()?;
+    Some(receive)
+}
+
+/// The image when it is complete, and when that was.
+pub fn finished(generator: &mut FrameGen, pair: &Pair, phase: f32) -> Option<(Frame, Instant)> {
+    finished_image(&started_image(generator, pair, phase)?)
+}
+
+fn finished_image(coming: &Coming) -> Option<(Frame, Instant)> {
+    let (frame, at, result) = coming.recv().ok()?;
     if let Err(error) = result {
         println!("  {error}");
         return None;
@@ -444,6 +521,14 @@ fn mix(a: &Frame, b: &Frame) -> Result<Frame, MediaError> {
     let halves = a.read_nv12()?.into_iter().zip(b.read_nv12()?);
     let bytes: Vec<u8> = halves.map(|(a, b)| a.midpoint(b)).collect();
     Frame::from_nv12(w, h, &bytes, 0, 0)
+}
+
+/// The longest row of neighbours in a folder.
+pub fn burst(folder: &Path) -> Result<Vec<Frame>, MediaError> {
+    let frames = read(folder, 1.0)?;
+    let bursts = frames.chunk_by(|a, b| b.at - a.at < NEIGHBOURS);
+    let longest = bursts.max_by_key(|burst| burst.len()).unwrap_or(&[]);
+    Ok(longest.iter().map(|one| one.frame.clone()).collect())
 }
 
 /// Frames are called `real-<arrival in microseconds>-<anything>-WxH.nv12`.
@@ -489,26 +574,11 @@ fn save(options: &Options, name: &str, frame: &Frame) -> Result<(), MediaError> 
     std::fs::write(path, frame.read_nv12()?).map_err(|e| MediaError::Capture(e.to_string()))
 }
 
-fn ms(time: Duration) -> f64 {
+pub fn ms(time: Duration) -> f64 {
     time.as_secs_f64() * 1e3
 }
 
-unsafe extern "C" {
-    static mach_task_self_: u32;
-    fn task_info(task: u32, flavor: u32, info: *mut u64, count: *mut u32) -> i32;
-}
-
-/// Memory of this process as Activity Monitor shows it, in MB. 0 if macOS does not say.
-fn footprint() -> f64 {
-    const TASK_VM_INFO: u32 = 22;
-    const PHYS_FOOTPRINT: usize = 18;
-    let mut info = [0u64; 48];
-    let mut count = 2 * info.len() as u32 - 3;
-    // SAFETY: the buffer has room for `count` numbers of 32 bits, which is all that is written.
-    let code = unsafe { task_info(mach_task_self_, TASK_VM_INFO, info.as_mut_ptr(), &mut count) };
-    if code == 0 {
-        info[PHYS_FOOTPRINT] as f64 / 1048576.0
-    } else {
-        0.0
-    }
+/// Memory of this process as Activity Monitor shows it, in MB.
+pub fn footprint() -> f64 {
+    Memory::now().all_mb()
 }

@@ -1,6 +1,6 @@
-// Apple's images are softer than the frames beside them, which shimmers when both take turns on the screen. So they get the fine
-// part of the real frames, moved to where it belongs. Shapes, brightness and colour stay those of the image: whole pixels moved
-// from the frames would tear wherever the motion is wrong.
+// Apple's images are softer than the frames beside them, which shimmers when both take turns on the screen. Where the frames, moved
+// to where they belong, fit the image they are shown instead of it, only as bright as the image is there. Elsewhere shapes stay those
+// of the image, which gets no more than weak texture from the frames: more would tear wherever the motion is wrong.
 
 struct DetailInfo {
     Inside inside;
@@ -12,9 +12,11 @@ struct DetailInfo {
 
 constant float DETAIL_CELL = 8.0;   // `detail_motion` finds a vector for so many pixels across
 constant float DETAIL_FINE = 4.0;   // and `detail_finer` for so many
+constant float DETAIL_GOOD = 1.5;   // steps of brightness by which both frames and an image that fits them are apart
 constant float DETAIL_OWN = 1.5;    // so much more of its own fine part an image gets at most
-constant float DETAIL_MORE = 1.35;  // because the strong part of it is cut
-constant float DETAIL_WEAK = 18.0 / 255.0;   // texture up to this may be from a frame that does not quite fit
+constant float DETAIL_MORE = 1.8;   // because the strong part of it is cut
+constant float DETAIL_WEAK = 18.0 / 255.0;   // texture up to this may be from a frame that does not quite fit, if the other has it, too
+constant float DETAIL_GRAIN = 5.0 / 255.0;   // and up to this if it has not
 
 constexpr sampler detail_linear(coord::normalized, address::clamp_to_edge, filter::linear);
 constexpr sampler detail_nearest(coord::normalized, address::clamp_to_edge, filter::nearest);
@@ -56,8 +58,27 @@ static float misfit(texture2d<float> made, texture2d<float> luma_a, texture2d<fl
     return sum * 255.0 / float(side * side);
 }
 
+// The two best of many vectors, by a quick look at a quarter of the places.
+struct Best {
+    float2 first;
+    float2 second;
+    float of_first;
+    float of_second;
+};
+
+static bool same_way(float2 v, float2 w) { return distance_squared(v, w) < 0.0625; }
+
+static void look(thread Best &best, float2 v, float now) {
+    bool first = now < best.of_first;
+    if (!first && now >= best.of_second) return;
+    best.second = first ? best.first : v;
+    best.of_second = first ? best.of_first : now;
+    best.first = first ? v : best.first;
+    best.of_first = first ? now : best.of_first;
+}
+
 // For cells of the image: the vector that fits best, out of those that the motion has around. A thing is up to half of its way
-// from where it is in B, so some are looked for far away.
+// from where it is in B, so some are looked for far away. Where the one right here fits as well as noise allows, nobody else is asked.
 kernel void detail_motion(texture2d<float> made [[texture(0)]],
                           texture2d<float> luma_a [[texture(1)]],
                           texture2d<float> luma_b [[texture(2)]],
@@ -69,16 +90,29 @@ kernel void detail_motion(texture2d<float> made [[texture(0)]],
     float2 p = (float2(at) + 0.5) * DETAIL_CELL;
     float2 best = 0.0;
     float least = misfit(made, luma_a, luma_b, p, best, 3.0, 4, info);
-    float2 last = 0.0;
-    for (int ring = 0; ring < 5; ring++) {
-        float far = ring == 0 ? 0.0 : 8.0 * float(1 << (ring - 1));
-        for (int i = 0; i < 9; i++) {
-            if ((i == 4) != (ring == 0)) continue;
-            float2 q = p + float2(float(i % 3 - 1), float(i / 3 - 1)) * far;
+    float2 own = motion.sample(detail_nearest, p / grid).rg * info.unit;
+    if (!same_way(own, best)) {
+        float now = misfit(made, luma_a, luma_b, p, own, 3.0, 4, info) + 0.25;
+        if (now < least) {
+            least = now;
+            best = own;
+        }
+    }
+    if (least > DETAIL_GOOD) {
+        Best far = {own, own, 1e6, 1e6};
+        float2 last = own;
+        for (int i = 0; i < 32; i++) {
+            int way = i % 8 + (i % 8 > 3 ? 1 : 0);
+            float2 q = p + float2(float(way % 3 - 1), float(way / 3 - 1)) * float(8 << (i / 8));
             float2 v = motion.sample(detail_nearest, q / grid).rg * info.unit;
             // Mostly all of them are the same.
-            if (length(v - best) < 0.25 || length(v - last) < 0.25 || length(v) < 0.25) continue;
+            if (same_way(v, 0.0) || same_way(v, own) || same_way(v, last) || same_way(v, far.first)) continue;
             last = v;
+            look(far, v, misfit(made, luma_a, luma_b, p, v, 5.0, 2, info));
+        }
+        for (int i = 0; i < 2; i++) {
+            float2 v = i == 0 ? far.first : far.second;
+            if (same_way(v, own)) break;
             float now = misfit(made, luma_a, luma_b, p, v, 3.0, 4, info) + 0.25;
             if (now < least) {
                 least = now;
@@ -99,17 +133,26 @@ kernel void detail_finer(texture2d<float> made [[texture(0)]],
                          uint2 at [[thread_position_in_grid]]) {
     int2 end = int2(int(found.get_width()) - 1, int(found.get_height()) - 1);
     float2 p = (float2(at) + 0.5) * DETAIL_FINE;
-    float2 best = found.read(uint2(min(int2(at / 2), end))).rg;
+    float2 own = found.read(uint2(min(int2(at / 2), end))).rg;
+    float2 best = own;
     float least = misfit(made, luma_a, luma_b, p, best, 2.0, 4, info) - 0.25;
-    for (int i = 0; i < 9; i++) {
-        if (i == 4) continue;
-        int2 q = clamp(int2(at / 2) + int2(i % 3 - 1, i / 3 - 1), int2(0, 0), end);
-        float2 v = found.read(uint2(q)).rg;
-        if (length(v - best) < 0.25) continue;
-        float now = misfit(made, luma_a, luma_b, p, v, 2.0, 4, info);
-        if (now < least) {
-            least = now;
-            best = v;
+    if (least > DETAIL_GOOD) {
+        Best around = {own, own, 1e6, 1e6};
+        for (int i = 0; i < 9; i++) {
+            if (i == 4) continue;
+            int2 q = clamp(int2(at / 2) + int2(i % 3 - 1, i / 3 - 1), int2(0, 0), end);
+            float2 v = found.read(uint2(q)).rg;
+            if (same_way(v, own) || same_way(v, around.first)) continue;
+            look(around, v, misfit(made, luma_a, luma_b, p, v, 3.5, 2, info));
+        }
+        for (int i = 0; i < 2; i++) {
+            float2 v = i == 0 ? around.first : around.second;
+            if (same_way(v, own)) break;
+            float now = misfit(made, luma_a, luma_b, p, v, 2.0, 4, info);
+            if (now < least) {
+                least = now;
+                best = v;
+            }
         }
     }
     finer.write(float4(best, 0.0, 0.0), at);
@@ -178,10 +221,22 @@ static float still_of(texture2d<float> keep, float2 p, float2 full) {
     return saturate((keep.sample(detail_linear, p / full).r - 0.25) / 0.5);
 }
 
-// How much of B goes into what stands still. Mostly it is the same in both. If the scene behind it or the light changed it is in
-// between, but a symbol that turns into another one is one of them.
-static float later_part(float a, float b, constant DetailInfo &info) {
-    return mix(info.phase, info.phase > 0.5 ? 1.0 : 0.0, smoothstep(24.0 / 255.0, 64.0 / 255.0, abs(b - a)));
+// How much of B goes into what stands still around `p`. Mostly it is the same in both frames, and then the nearer one is shown, because
+// a mix would have less noise than either. If the light changes, or the scene that shines through, it is in between. But a symbol that
+// turns into another one gets brighter here and darker there, and is one of them. The places looked at reach over strokes of eight
+// pixels, because within a single one it only gets brighter.
+static float later_part(texture2d<float> luma_a, texture2d<float> luma_b, float2 p, float2 full, float phase) {
+    float sum = 0.0;
+    float change = 0.0;
+    for (int i = 0; i < 16; i++) {
+        float2 q = (p + (float2(float(i % 4), float(i / 4)) - 1.5) * 4.0) / full;
+        float d = luma_b.sample(detail_linear, q).r - luma_a.sample(detail_linear, q).r;
+        sum += d / 16.0;
+        change += abs(d) / 16.0;
+    }
+    float same = 1.0 - smoothstep(2.0 / 255.0, 5.0 / 255.0, change);
+    float turns = smoothstep(12.0 / 255.0, 32.0 / 255.0, change) * (1.0 - smoothstep(0.5, 0.8, abs(sum) / max(change, 1e-6)));
+    return mix(phase, phase > 0.5 ? 1.0 : 0.0, max(same, turns));
 }
 
 // A frame of all this. The margin comes from the real frame, and so does what stands still. One thread per chroma sample, so four
@@ -209,6 +264,8 @@ kernel void detail_frame(texture2d<float> made_luma [[texture(0)]],
         spread = max(spread, length(motion.sample(detail_nearest, q / full).rg - v));
     }
     float steady = 1.0 - smoothstep(0.75, 2.0, spread);
+    // Between two things that move apart there is no vector, so there it is the one of the nearest cell.
+    if (steady <= 0.0) v = motion.sample(detail_nearest, middle / full).rg;
 
     // Whether the real frames agree with the image and with each other, over 8 by 8 pixels. The image is soft, so where they
     // have contrast it may be off by more. Where they have none and the image has, it shows something that they do not.
@@ -217,7 +274,9 @@ kernel void detail_frame(texture2d<float> made_luma [[texture(0)]],
     float2 low = 1.0;
     float2 high = 0.0;
     float3 fine = 0.0;      // energy of the steps from one pixel to the next: of A, B and the image
-    float2 common = 0.0;    // and what the image has in common with A and B
+    float2 common = 0.0;    // what the image has in common with A and B
+    float mutual = 0.0;     // and those two with each other
+    float2 light = 0.0;     // how much brighter it is than A and B
     for (int i = 0; i < 16; i++) {
         float2 q = middle + (float2(float(i % 4), float(i / 4)) - 1.5) * 2.0;
         // Single pixels, because the finest part is what the image has least of.
@@ -228,6 +287,7 @@ kernel void detail_frame(texture2d<float> made_luma [[texture(0)]],
         float b = luma_b.sample(detail_linear, in_b(q, v, info) / full).r;
         most = max(most, abs(float3(a - m, b - m, 0.5 * (a + b) - m)));
         between += abs(a - b) / 16.0;
+        light += (m - float2(a, b)) / 16.0;
         low = min(low, float2(a, b));
         high = max(high, float2(a, b));
         float of_m = made_luma.sample(detail_nearest, one / full).r - made_luma.sample(detail_nearest, beside / full).r;
@@ -237,6 +297,7 @@ kernel void detail_frame(texture2d<float> made_luma [[texture(0)]],
             - luma_b.sample(detail_nearest, in_b(beside, v, info) / full).r;
         fine += float3(of_a * of_a, of_b * of_b, of_m * of_m);
         common += float2(of_a * of_m, of_b * of_m);
+        mutual += of_a * of_b;
     }
     float2 contrast = high - low;
     float shared = min(contrast.x, contrast.y);
@@ -265,9 +326,11 @@ kernel void detail_frame(texture2d<float> made_luma [[texture(0)]],
     float add = (sqrt(max(shares * shares + theirs * (wants - has), 0.0)) - shares) / theirs;
     if (no_a || no_b || wants < has) add = 0.0;
     add = min(DETAIL_MORE * add, 2.0);
+    float weak = mix(DETAIL_GRAIN, DETAIL_WEAK, smoothstep(0.1, 0.5, mutual / sqrt(max(fine.x * fine.y, 1e-12))));
 
     bool later = info.phase > 0.5;
-    float later_parts = 0.0;
+    float still = still_of(keep, middle, full);
+    float part = still > 0.0 ? later_part(luma_a, luma_b, middle, full, info.phase) : info.phase;
     float2 corner = float2(at) * 2.0 + 0.5;
     Taps taps = taps_at(of_b ? in_b(corner, v, info) : in_a(corner, v, info));
     for (uint i = 0; i < 4; i++) {
@@ -275,22 +338,22 @@ kernel void detail_frame(texture2d<float> made_luma [[texture(0)]],
         float2 q = float2(p) + 0.5;
         float a = luma_a.read(p).r;
         float b = luma_b.read(p).r;
-        float part_b = later_part(a, b, info);
-        later_parts += 0.25 * part_b;
-        float made = made_luma.read(p).r;
-        float soft = blurred(made_luma, q, full);
-        float2 beside = q - corner;
-        float2 from = of_b ? in_b(q, v, info) : in_a(q, v, info);
-        float moved = of_b ? sharp_sample(luma_b, taps, beside, full) - blurred(luma_b, from, full)
-                           : sharp_sample(luma_a, taps, beside, full) - blurred(luma_a, from, full);
-        float weave = own * (made - soft) + add * clamp(moved, -DETAIL_WEAK, DETAIL_WEAK);
-        float shown = mix(soft + mix(weave, moved, trust), mix(a, b, part_b), still_of(keep, q, full));
+        float moved = of_b ? sharp_sample(luma_b, taps, q - corner, full) : sharp_sample(luma_a, taps, q - corner, full);
+        // Fine parts of one on the soft edges of the other would make both stronger if they are not quite at the same place.
+        float shown = moved + (of_b ? light.y : light.x);
+        if (trust < 1.0) {
+            float soft = blurred(made_luma, q, full);
+            float fine = moved - (of_b ? blurred(luma_b, in_b(q, v, info), full) : blurred(luma_a, in_a(q, v, info), full));
+            float weave = soft + own * (made_luma.read(p).r - soft) + add * clamp(fine, -weak, weak);
+            shown = mix(weave, shown, trust);
+        }
+        shown = mix(shown, mix(a, b, part), still_of(keep, q, full));
         float strength = is_inside(p, info.inside) ? info.strength : 0.0;
         to_luma.write(float4(mix(later ? b : a, shown, strength)), p);
     }
     float2 a = chroma_a.read(at).rg;
     float2 b = chroma_b.read(at).rg;
-    float2 shown = mix(made_chroma.read(at).rg, mix(a, b, later_parts), still_of(keep, middle, full));
+    float2 shown = mix(made_chroma.read(at).rg, mix(a, b, part), still);
     float strength = is_inside(at * 2, info.inside) ? info.strength : 0.0;
     to_chroma.write(float4(mix(later ? b : a, shown, strength), 0.0, 0.0), at);
 }

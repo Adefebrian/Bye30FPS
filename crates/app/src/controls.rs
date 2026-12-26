@@ -1,7 +1,8 @@
-//! Standard controls with a closure as their action, and the glass they float on.
+//! Controls with a closure as their action, and what they float on.
 
 use std::cell::RefCell;
 use std::ptr::NonNull;
+use std::rc::Rc;
 #[cfg(feature = "measure")]
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -14,6 +15,8 @@ use objc2_app_kit::*;
 use objc2_foundation::{
     NSArray, NSDictionary, NSObject, NSPoint, NSRect, NSSize, NSString, NSTimer,
 };
+
+use crate::look::{Chip, Kind, Rail, colour, plate};
 
 /// How often the main thread did something by itself for what is on the screen. The statistics for developers show
 /// it, because it has to stand still while the controls are away.
@@ -134,64 +137,84 @@ impl Maker {
         self.handlers.borrow_mut().push(handler);
     }
 
-    /// One of a few values, side by side. The one in use has the system's accent.
+    fn chip(
+        &self,
+        kind: Kind,
+        title: &str,
+        label: &str,
+        act: impl Fn(&Chip) + 'static,
+    ) -> Retained<Chip> {
+        let chip = Chip::new(self.mtm, kind, title);
+        self.attach(&chip, label, move |sender| {
+            if let Some(chip) = sender.downcast_ref::<Chip>() {
+                act(chip);
+            }
+        });
+        // As large as it says.
+        for way in [
+            NSLayoutConstraintOrientation::Horizontal,
+            NSLayoutConstraintOrientation::Vertical,
+        ] {
+            chip.setContentHuggingPriority_forOrientation(NSLayoutPriorityRequired - 1.0, way);
+        }
+        chip
+    }
+
+    /// One of a few values, side by side. The one in use is lime.
     pub fn segments(
         &self,
         titles: &[&str],
         label: &str,
-        size: NSControlSize,
         chosen: impl Fn(usize) + 'static,
-    ) -> Retained<NSSegmentedControl> {
-        let titles: Vec<_> = titles.iter().map(|t| NSString::from_str(t)).collect();
-        // SAFETY: without a target there is nothing to be wrong about.
-        let control = unsafe {
-            NSSegmentedControl::segmentedControlWithLabels_trackingMode_target_action(
-                &NSArray::from_retained_slice(&titles),
-                NSSegmentSwitchTracking::SelectOne,
-                None,
-                None,
-                self.mtm,
-            )
-        };
-        control.setControlSize(size);
-        control.setSelectedSegmentBezelColor(Some(&NSColor::controlAccentColor()));
-        self.attach(&control, label, move |sender| {
-            if let Some(control) = sender.downcast_ref::<NSSegmentedControl>()
-                && let Ok(index) = usize::try_from(control.selectedSegment())
-            {
-                chosen(index);
-            }
-        });
-        control
+    ) -> Choice {
+        let chips = self.choices(Kind::Segment, titles, chosen);
+        let views: Vec<&NSView> = chips.iter().map(|chip| &***chip as &NSView).collect();
+        let row = stack(self.mtm, ROW, 0.0, &views);
+        let view = plate(self.mtm, &row, (0.0, 0.0), None, Some(colour::line()));
+        Choice::new(view, chips, label)
     }
 
-    /// A single one that is on or off, and looks like the others.
-    pub fn toggle(
+    /// The same, but large ones with a line about each, as many in a row as `across`, which fill `width`.
+    pub fn cards(
         &self,
-        title: &str,
-        tip: &str,
-        size: NSControlSize,
-        switched: impl Fn(bool) + 'static,
-    ) -> Retained<NSSegmentedControl> {
-        // SAFETY: as above.
-        let control = unsafe {
-            NSSegmentedControl::segmentedControlWithLabels_trackingMode_target_action(
-                &NSArray::from_retained_slice(&[NSString::from_str(title)]),
-                NSSegmentSwitchTracking::SelectAny,
-                None,
-                None,
-                self.mtm,
-            )
-        };
-        control.setControlSize(size);
-        control.setSelectedSegmentBezelColor(Some(&NSColor::controlAccentColor()));
-        control.setToolTip_forSegment(Some(&NSString::from_str(tip)), 0);
-        self.attach(&control, title, move |sender| {
-            if let Some(control) = sender.downcast_ref::<NSSegmentedControl>() {
-                switched(control.isSelectedForSegment(0));
-            }
+        titles: &[&str],
+        label: &str,
+        (across, width): (usize, f64),
+        chosen: impl Fn(usize) + 'static,
+    ) -> Choice {
+        const GAP: f64 = 8.0;
+        let chips = self.choices(Kind::Card, titles, chosen);
+        let each = (width + GAP) / across as f64 - GAP;
+        for chip in &chips {
+            size(chip, Some(each), None);
+        }
+        let rows = chips.chunks(across).map(|chips| {
+            let views: Vec<&NSView> = chips.iter().map(|chip| &***chip as &NSView).collect();
+            stack(self.mtm, ROW, GAP, &views)
         });
-        control
+        let rows: Vec<_> = rows.collect();
+        let views: Vec<&NSView> = rows.iter().map(|row| &**row as &NSView).collect();
+        let view = Retained::into_super(stack(self.mtm, COLUMN, GAP, &views));
+        Choice::new(view, chips, label)
+    }
+
+    fn choices(
+        &self,
+        kind: Kind,
+        titles: &[&str],
+        chosen: impl Fn(usize) + 'static,
+    ) -> Vec<Retained<Chip>> {
+        let chosen = Rc::new(chosen);
+        let chips = titles.iter().enumerate().map(|(i, title)| {
+            let chosen = chosen.clone();
+            self.chip(kind, title, title, move |_| chosen(i))
+        });
+        chips.collect()
+    }
+
+    /// A single one that is lit or not, and looks like the others. What it is after a click is for others to say.
+    pub fn toggle(&self, title: &str, act: impl Fn() + 'static) -> Retained<Chip> {
+        self.chip(Kind::Segment, title, title, move |_| act())
     }
 
     pub fn slider(
@@ -200,20 +223,13 @@ impl Maker {
         label: &str,
         moved: impl Fn(i32) + 'static,
     ) -> Retained<NSSlider> {
-        // SAFETY: as above.
-        let slider = unsafe {
-            NSSlider::sliderWithValue_minValue_maxValue_target_action(
-                range.0.into(),
-                range.0.into(),
-                range.1.into(),
-                None,
-                None,
-                self.mtm,
-            )
-        };
+        let slider = NSSlider::new(self.mtm);
+        // First, because it brings values of its own.
+        slider.setCell(Some(&Rail::new(self.mtm)));
+        slider.setMinValue(range.0.into());
+        slider.setMaxValue(range.1.into());
         slider.setContinuous(true);
-        // The accent is for what is switched on.
-        slider.setTrackFillColor(Some(&NSColor::secondaryLabelColor()));
+        size(&slider, None, Some(24.0));
         self.attach(&slider, label, move |sender| {
             if let Some(slider) = sender.downcast_ref::<NSSlider>() {
                 moved(slider.doubleValue().round() as i32);
@@ -222,14 +238,8 @@ impl Maker {
         slider
     }
 
-    pub fn switch(&self, label: &str, switched: impl Fn(bool) + 'static) -> Retained<NSSwitch> {
-        let switch = NSSwitch::new(self.mtm);
-        self.attach(&switch, label, move |sender| {
-            if let Some(switch) = sender.downcast_ref::<NSSwitch>() {
-                switched(switch.state() == NSControlStateValueOn);
-            }
-        });
-        switch
+    pub fn switch(&self, label: &str, switched: impl Fn(bool) + 'static) -> Retained<Chip> {
+        self.chip(Kind::Switch, "", label, move |chip| switched(chip.is_on()))
     }
 
     pub fn list(&self, label: &str, chosen: impl Fn(usize) + 'static) -> Retained<NSPopUpButton> {
@@ -249,23 +259,48 @@ impl Maker {
     }
 
     /// `label` is what VoiceOver says, which may be more than the title.
-    pub fn button(&self, title: &str, label: &str, act: impl Fn() + 'static) -> Retained<NSButton> {
-        let button = NSButton::new(self.mtm);
-        button.setTitle(&NSString::from_str(title));
-        button.setBezelStyle(NSBezelStyle::Push);
-        self.attach(&button, label, move |_| act());
-        button
+    pub fn button(&self, title: &str, label: &str, act: impl Fn() + 'static) -> Retained<Chip> {
+        self.chip(Kind::Action, title, label, move |_| act())
     }
 
     /// An icon without a frame. 28 points are easy to hit.
     pub fn icon(&self, symbol: &str, label: &str, act: impl Fn() + 'static) -> Retained<NSButton> {
-        let button = self.button("", label, act);
+        let button = NSButton::new(self.mtm);
+        self.attach(&button, label, move |_| act());
         button.setBordered(false);
         button.setImagePosition(NSCellImagePosition::ImageOnly);
-        button.setContentTintColor(Some(&NSColor::labelColor()));
+        button.setContentTintColor(Some(&colour::paper()));
         set_icon(&button, symbol, label);
         size(&button, Some(32.0), Some(28.0));
         button
+    }
+}
+
+/// A few of which one is in use.
+pub struct Choice {
+    pub view: Retained<NSView>,
+    pub chips: Vec<Retained<Chip>>,
+}
+
+impl Choice {
+    fn new(view: Retained<NSView>, chips: Vec<Retained<Chip>>, label: &str) -> Choice {
+        view.setAccessibilityElement(true);
+        // SAFETY: a constant that AppKit defines.
+        view.setAccessibilityRole(Some(unsafe { NSAccessibilityRadioGroupRole }));
+        view.setAccessibilityLabel(Some(&NSString::from_str(label)));
+        Choice { view, chips }
+    }
+
+    /// `None` for none of them.
+    pub fn select(&self, at: Option<usize>) {
+        for (i, chip) in self.chips.iter().enumerate() {
+            chip.set_on(at == Some(i));
+        }
+    }
+
+    pub fn set_help(&self, help: &str) {
+        self.view
+            .setAccessibilityHelp(Some(&NSString::from_str(help)));
     }
 }
 
@@ -284,7 +319,7 @@ fn symbol(name: &str, label: Option<&NSString>) -> Option<Retained<NSImage>> {
 pub fn sign(mtm: MainThreadMarker, name: &str) -> Retained<NSImageView> {
     let sign = NSImageView::new(mtm);
     sign.setImage(symbol(name, None).as_deref());
-    sign.setContentTintColor(Some(&NSColor::labelColor()));
+    sign.setContentTintColor(Some(&colour::paper()));
     // The control says it.
     sign.setAccessibilityElement(false);
     size(&sign, Some(24.0), Some(28.0));
@@ -341,9 +376,9 @@ pub fn label(mtm: MainThreadMarker, text: &str, look: Text) -> Retained<NSTextFi
     };
     label.setFont(Some(&font));
     let color = if look == Text::Hint {
-        NSColor::secondaryLabelColor()
+        colour::grey()
     } else {
-        NSColor::labelColor()
+        colour::paper()
     };
     label.setTextColor(Some(&color));
     label.setTranslatesAutoresizingMaskIntoConstraints(false);
@@ -362,6 +397,14 @@ pub fn set_text(label: &NSTextField, text: &str) -> bool {
     new
 }
 
+/// What is said when the mouse rests on it.
+pub fn set_tip(view: &NSView, tip: &str) {
+    let tip = NSString::from_str(tip);
+    if view.toolTip().as_deref() != Some(&*tip) {
+        view.setToolTip(Some(&tip));
+    }
+}
+
 pub fn set_hidden(view: &NSView, hidden: bool) {
     if view.isHidden() != hidden {
         view.setHidden(hidden);
@@ -377,14 +420,6 @@ pub fn set_enabled(control: &NSControl, on: bool) {
 pub fn set_value(slider: &NSSlider, value: f64) {
     if slider.doubleValue() != value {
         slider.setDoubleValue(value);
-    }
-}
-
-/// `None` for none of them.
-pub fn select(control: &NSSegmentedControl, segment: Option<usize>) {
-    let segment = segment.map_or(-1, |at| at as isize);
-    if control.selectedSegment() != segment {
-        control.setSelectedSegment(segment);
     }
 }
 
@@ -432,15 +467,28 @@ pub fn pad(mtm: MainThreadMarker, inner: &NSView, x: f64, y: f64) -> Retained<NS
 pub const ROW: NSUserInterfaceLayoutOrientation = NSUserInterfaceLayoutOrientation::Horizontal;
 pub const COLUMN: NSUserInterfaceLayoutOrientation = NSUserInterfaceLayoutOrientation::Vertical;
 
-/// The system's glass around `content`. It becomes solid by itself with Reduce Transparency.
-pub fn glass(mtm: MainThreadMarker, content: &NSView, radius: f64) -> Retained<NSGlassEffectView> {
-    let glass = NSGlassEffectView::new(mtm);
-    glass.setCornerRadius(radius);
-    // The text is white, and the game behind it may be too. This is enough for it even without the system's part.
-    glass.setTintColor(Some(&NSColor::colorWithWhite_alpha(0.0, 0.55)));
-    glass.setContentView(Some(content));
-    glass.setTranslatesAutoresizingMaskIntoConstraints(false);
-    glass
+/// What stands over the game: nearly solid, as the text on it is white and the game behind it may be too.
+pub fn floating(mtm: MainThreadMarker, inner: &NSView, x: f64, y: f64) -> Retained<NSView> {
+    let ink = colour::ink().colorWithAlphaComponent(0.88);
+    plate(mtm, inner, (x, y), Some(ink), Some(colour::line()))
+}
+
+/// `inner` fills `outer`.
+pub fn fill(inner: &NSView, outer: &NSView) {
+    activate(&[
+        inner
+            .leadingAnchor()
+            .constraintEqualToAnchor(&outer.leadingAnchor()),
+        inner
+            .trailingAnchor()
+            .constraintEqualToAnchor(&outer.trailingAnchor()),
+        inner
+            .topAnchor()
+            .constraintEqualToAnchor(&outer.topAnchor()),
+        inner
+            .bottomAnchor()
+            .constraintEqualToAnchor(&outer.bottomAnchor()),
+    ]);
 }
 
 pub fn activate(constraints: &[Retained<NSLayoutConstraint>]) {

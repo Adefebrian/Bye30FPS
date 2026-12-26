@@ -331,6 +331,96 @@ fn exact_repeats_in_a_slow_game_never_read_as_60() {
     }
 }
 
+/// A game of 30 fps at 1080p120, as the card gives it: four frames for each picture, and three or five now and then. Neither
+/// may a new picture be hidden for that, nor the game be taken for another one for long.
+#[test]
+fn a_picture_that_stays_for_three_or_five_frames_changes_nothing() {
+    for (name, odd) in [
+        ("one in ten", 10),
+        ("one in twenty", 20),
+        ("one in four", 4),
+    ] {
+        for exact in [false, true] {
+            for with_changed in [false, true] {
+                let mut random = Random(5);
+                let mut series = Vec::new();
+                for picture in 0..600 {
+                    let length = match picture % (2 * odd) {
+                        i if i == odd / 2 => 3,
+                        i if i == odd + odd / 2 => 5,
+                        _ => 4,
+                    };
+                    series.push((MOVING * random.next(0.2, 1.5), 0.2));
+                    for repeat in 1..length {
+                        let noise = DUP_A * random.next(0.9, 1.1);
+                        let is_exact = exact && repeat % 2 == 1;
+                        series.push((if is_exact { 0.0 } else { noise }, 0.0));
+                    }
+                }
+                let readings = &run_with(120, &series, with_changed)[48..];
+                let at_30 = count(readings, ContentRate::F30) as f64 / readings.len() as f64;
+                let frames = || readings.iter().zip(&series[48..]);
+                let hidden = frames().filter(|(r, f)| f.1 > 0.1 && !r.is_new).count();
+                let doubled = frames().filter(|(r, f)| f.1 < 0.1 && r.is_new).count();
+                println!(
+                    "{name}, exact {exact}, changed {with_changed}: {:.1} % at 30, {hidden} hidden, {doubled} doubled of {}",
+                    at_30 * 100.0,
+                    readings.len()
+                );
+                assert_eq!(hidden, 0, "{name}");
+            }
+        }
+    }
+}
+
+/// A card loses one frame in 60 or so on its way. If it was a new picture the next one shows it, one frame later, and if it was a
+/// repeat the next picture comes one frame sooner. Neither may hide a picture or look like another game.
+#[test]
+fn a_frame_that_never_came_changes_nothing() {
+    for (hz, frames, rate) in [
+        (60, 2, ContentRate::F30),
+        (60, 1, ContentRate::F60),
+        (120, 4, ContentRate::F30),
+        (120, 2, ContentRate::F60),
+    ] {
+        for exact in [false, true] {
+            for with_changed in [false, true] {
+                let mut random = Random(9);
+                let mut series = Vec::new();
+                // The motion of a picture that was lost, which the next frame has then.
+                let mut missed = None;
+                for i in 0..60 * hz as usize {
+                    let new = (i % frames == 0).then(|| MOVING * random.next(0.2, 1.5));
+                    let noise = DUP_A * random.next(0.9, 1.1);
+                    if i % 59 == 58 {
+                        missed = new.or(missed);
+                        continue;
+                    }
+                    series.push(match new.or(missed.take()) {
+                        Some(motion) => (motion, 0.2),
+                        None => (if exact { 0.0 } else { noise }, 0.0),
+                    });
+                }
+                let readings = &run_with(hz, &series, with_changed)[48..];
+                let what = format!("{hz} Hz, {rate:?}, exact {exact}, changed {with_changed}");
+                let frames = || readings.iter().zip(&series[48..]);
+                let hidden = frames().filter(|(r, f)| f.1 > 0.1 && !r.is_new).count();
+                // Nothing but motion and exact repeats, without a word about how many points moved, may as well be a card with
+                // noise: then no rate is named. The app always knows how many.
+                let unsure = exact && !with_changed;
+                let is_other =
+                    |r: &&Reading| r.rate != rate && !(unsure && r.rate == ContentRate::Unknown);
+                let other = readings.iter().filter(is_other).count();
+                println!(
+                    "{what}: {hidden} hidden, {other} at another rate of {}",
+                    readings.len()
+                );
+                assert_eq!((hidden, other), (0, 0), "{what}");
+            }
+        }
+    }
+}
+
 #[test]
 fn slow_fade_without_changed_points_is_still_a_game() {
     // No point moves more than 3 levels, so the fraction says nothing and the strength decides.
@@ -927,7 +1017,7 @@ fn a_rate_by_hand_hides_nothing_of_a_menu() {
     assert!(in_a_row(&forced) <= in_a_row(&auto));
 }
 
-/// With 120 chosen and a signal of 60 nothing was generated for 40 minutes, and at 60 images a second every
+/// With 120 chosen and a signal of 60 nothing was generated for 40 minutes of play, and at 60 images a second every
 /// second frame would have been left out.
 #[test]
 fn a_rate_that_the_signal_cannot_carry_is_detected_instead() {

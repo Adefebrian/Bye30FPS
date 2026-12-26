@@ -42,15 +42,24 @@ const FASTER_NS: u64 = 500_000_000;
 /// When all are tried again the lead first has to grow for them, unless it cannot be enough.
 const LEAD_GROWS_NS: u64 = 700_000_000;
 
-/// So many of the last `ONE_BY_ONE` pairs took longer for a single image than there is until the next pair, for more than
-/// half a second with 30 fps. The generator never catches up then, and all frames are delayed for images of which some are
-/// always missing.
-const BEHIND: u32 = 42;
-const ONE_BY_ONE: u32 = 48;
-/// It is given up for this long, and twice as long each time it is no better. A try delays frames for half a second, which is
-/// better than to go on for minutes without images when there is time for them again.
-const GIVEN_UP_NS: u64 = 1_000_000_000;
-const MAX_GIVEN_UP_NS: u64 = 4_000_000_000;
+/// A generator that is used as it is or not at all keeps up if a pair takes no longer than there is until the next one. When so
+/// many more pairs were too slow than were not, half a second with 30 fps, it is given up: it never catches up, and all frames
+/// are delayed for images of which some are always missing.
+const PATIENCE: u32 = 14;
+/// One that has kept up for a while gets more, up to this. In the middle of a game the GPU goes to its lowest clock now and
+/// then, for up to 2.3 s, and is as fast as before after that. Without images for a moment the delay would go and come back,
+/// which is seen more than what is missing until then.
+const MOST_PATIENCE: u32 = 80;
+/// If it is still at the pair before the last when another one comes, it hangs, and that counts for so many.
+const HANGS: u32 = 5;
+/// Nor is there a reason to delay frames if it keeps up but hardly any image is shown for this long.
+const FOR_NOTHING_NS: u64 = 3_000_000_000;
+/// After ten seconds of good work it is given up for this long,
+const SHORT_REST_NS: u64 = 1_000_000_000;
+/// and if it is no better, or never was, for this long, twice as long each time. A try delays frames for half a second, which
+/// is better than to go on for minutes without images when there is time for them again.
+const GIVEN_UP_NS: u64 = 4_000_000_000;
+const MAX_GIVEN_UP_NS: u64 = 32_000_000_000;
 
 /// Whether there is time for the images of a pair.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,14 +182,14 @@ pub(crate) struct Governor {
     calm: Backoff,
     /// Trying again has failed, so more tries will come and go.
     in_vain: bool,
-    /// One bit for each of the last pairs with a single image, set if that took too long to keep up.
-    behind: u64,
+    /// How many pairs in a row may still take too long to keep up.
+    patience: u32,
     /// Nothing is generated until then, because of this.
     given_up: Option<(u64, Slow)>,
     /// That has just begun.
     gives_up: bool,
-    /// Since when it is tried again after that, or after another rest.
-    tried_ns: u64,
+    /// Since when it is tried, for the first time or after a rest.
+    tried_ns: Option<u64>,
     again: Backoff,
 }
 
@@ -209,10 +218,10 @@ impl Governor {
             raised_ns: None,
             calm: Backoff::new(CALM_NS, MAX_CALM_NS),
             in_vain: false,
-            behind: 0,
+            patience: PATIENCE,
             given_up: None,
             gives_up: false,
-            tried_ns: 0,
+            tried_ns: None,
             again: Backoff::new(GIVEN_UP_NS, MAX_GIVEN_UP_NS),
         }
     }
@@ -228,7 +237,7 @@ impl Governor {
             };
         }
         if self.factor <= 1 && factor > 1 {
-            self.settling = SCREEN_SETTLES;
+            self.settle();
         }
         self.factor = factor;
     }
@@ -237,10 +246,17 @@ impl Governor {
     pub(crate) fn warm_up(&mut self, pairs: u32) {
         self.settling = SCREEN_SETTLES;
         self.ignored = pairs;
-        self.behind = 0;
+        (self.patience, self.tried_ns) = (PATIENCE, None);
         self.recent = 0;
         self.no_room = 0;
         self.pair = None;
+    }
+
+    /// Images begin, or do so again. The first ones are late, because the engine and the GPU need a moment to get going, and the
+    /// screen has to find its pace.
+    fn settle(&mut self) {
+        (self.screen, self.settling) = (Watch::default(), SCREEN_SETTLES);
+        self.ignored = self.ignored.max(SETTLE);
     }
 
     /// While this is so, late images say nothing about the ones to come.
@@ -258,7 +274,7 @@ impl Governor {
         self.raised_ns = None;
         (self.halved, self.no_room, self.all_again_ns) = (false, 0, None);
         self.room.reset();
-        (self.behind, self.given_up, self.tried_ns) = (0, None, 0);
+        (self.patience, self.given_up, self.tried_ns) = (PATIENCE, None, None);
         self.again.reset();
     }
 
@@ -335,28 +351,28 @@ impl Governor {
         }
         self.recent = (self.recent << 1 | u32::from(slow)) & ((1 << WINDOW) - 1);
         let slow = self.recent.count_ones();
-        let uneasy = if self.auto {
-            UNEASY
-        } else {
-            UNEASY_AT_ALL_COSTS
+        // How many are too many, and for how long.
+        let (uneasy, many, lasts_ns) = match (self.all_or_nothing, self.auto) {
+            (true, _) => (UNEASY_AT_ALL_COSTS, FAR_TOO_MANY, FOR_NOTHING_NS),
+            (false, true) => (UNEASY, TOO_MANY, 0),
+            (false, false) => (UNEASY_AT_ALL_COSTS, FAR_TOO_MANY, OVERLOADED_NS),
         };
         if slow >= uneasy {
             self.uneasy_ns = now_ns;
         }
-        let too_slow = if self.auto {
-            slow >= TOO_MANY
-        } else if slow >= FAR_TOO_MANY {
-            now_ns.saturating_sub(*self.overloaded_ns.get_or_insert(now_ns)) >= OVERLOADED_NS
-        } else {
+        if slow < many {
             self.overloaded_ns = None;
-            false
-        };
+        }
+        let too_slow = slow >= many
+            && now_ns.saturating_sub(*self.overloaded_ns.get_or_insert(now_ns)) >= lasts_ns;
         // Without images there is nothing left to lower.
-        // A generator that is used as it is or not at all is judged by whether it keeps up, see `single`: images that come late
-        // are for the lead to make up for.
-        if too_slow && !self.all_or_nothing && self.factor >> self.halvings() > 1 {
-            self.level += 1;
-            self.lowered(now_ns);
+        if too_slow && self.factor >> self.halvings() > 1 {
+            if self.all_or_nothing {
+                self.give_up(Slow::Gpu, now_ns);
+            } else {
+                self.level += 1;
+                self.lowered(now_ns);
+            }
         }
     }
 
@@ -393,25 +409,45 @@ impl Governor {
 
     /// A pair of a generator that is used as it is or not at all. `behind` says that it takes too long to keep up.
     pub(crate) fn single(&mut self, behind: bool, now_ns: u64) {
+        if behind {
+            self.lose_patience(1, now_ns);
+        } else if self.ignored == 0 {
+            self.patience = (self.patience + 1).min(MOST_PATIENCE);
+        }
+    }
+
+    /// The same for a pair that it could not even take, because it is still at the one before the last.
+    pub(crate) fn hangs(&mut self, now_ns: u64) {
+        self.lose_patience(HANGS, now_ns);
+    }
+
+    fn lose_patience(&mut self, pairs: u32, now_ns: u64) {
         if self.ignored > 0 || self.given_up.is_some() {
             return;
         }
-        self.behind = (self.behind << 1 | u64::from(behind)) & ((1 << ONE_BY_ONE) - 1);
-        if self.behind.count_ones() >= BEHIND {
+        self.patience = self.patience.saturating_sub(pairs);
+        if self.patience == 0 {
             self.give_up(Slow::Gpu, now_ns);
         }
     }
 
     /// Until it is tried again frames are not delayed for it.
     fn give_up(&mut self, slow: Slow, now_ns: u64) {
-        if now_ns.saturating_sub(self.tried_ns) >= FAILED_NS {
+        let has_worked = self
+            .tried_ns
+            .is_some_and(|tried| now_ns.saturating_sub(tried) >= FAILED_NS);
+        let rest_ns = if has_worked {
             self.again.reset();
-        }
-        self.given_up = Some((now_ns + self.again.wait_ns, slow));
-        self.again.failed();
+            SHORT_REST_NS
+        } else {
+            let wait_ns = self.again.wait_ns;
+            self.again.failed();
+            wait_ns
+        };
+        self.given_up = Some((now_ns + rest_ns, slow));
         self.gives_up = true;
         // What was slow has had its answer.
-        (self.behind, self.recent, self.overloaded_ns) = (0, 0, None);
+        (self.patience, self.recent, self.overloaded_ns) = (PATIENCE, 0, None);
     }
 
     /// True once after the generator was given up. What is known of its times is no use for the next try.
@@ -477,13 +513,13 @@ impl Governor {
     pub(crate) fn tick(&mut self, image_ns: u64, now_ns: u64) -> bool {
         if self.given_up.is_some_and(|(until, _)| now_ns >= until) {
             self.given_up = None;
-            // As when images come for the first time: after a rest the engine and the GPU need a moment to get going.
-            (self.screen, self.settling) = (Watch::default(), SCREEN_SETTLES);
-            self.ignored = self.ignored.max(WARM_UP_APPLE);
+            self.settle();
         }
         if self.rests() {
             // That is no proof that it keeps up.
-            self.tried_ns = now_ns;
+            self.tried_ns = None;
+        } else {
+            self.tried_ns.get_or_insert(now_ns);
         }
         let faster = image_ns * 4 < self.slow_ns * 3;
         let wait_ns = if faster { FASTER_NS } else { self.room.wait_ns };
@@ -607,63 +643,127 @@ mod tests {
         changes
     }
 
+    /// A generator that makes one image per pair of a game with 30 fps, or none.
+    struct Single {
+        g: Governor,
+        now: u64,
+    }
+
+    impl Single {
+        const PAIR: u64 = S / 30;
+
+        fn new() -> Single {
+            let mut g = governor(MotionQuality::Hemat, 2);
+            g.all_or_nothing = true;
+            g.warm_up(0);
+            let mut single = Single { g, now: S };
+            single.g.tick(0, S);
+            single
+        }
+
+        /// So many pairs, each of them too slow to keep up or not, and their images shown or not. How many it took until it
+        /// was given up, if it was.
+        fn pairs(&mut self, count: u32, behind: bool, shown: bool) -> Option<u32> {
+            (1..=count).find(|_| {
+                self.now += Self::PAIR;
+                self.g.tick(0, self.now);
+                self.g.single(behind, self.now);
+                self.g.pair(!shown, self.now);
+                self.g.rests()
+            })
+        }
+
+        /// How long it rests.
+        fn rest(&mut self) -> f64 {
+            let from = self.now;
+            while self.g.rests() {
+                self.now += Self::PAIR;
+                self.g.tick(0, self.now);
+            }
+            (self.now - from) as f64 / S as f64
+        }
+    }
+
     #[test]
     fn a_generator_that_falls_behind_is_given_up_and_tried_ever_less_often() {
-        let mut g = governor(MotionQuality::Hemat, 2);
-        g.all_or_nothing = true;
-        g.warm_up(0);
-        let mut now = S;
-        // A hitch says nothing.
-        for i in 0..200 {
-            now += PAIR;
-            g.single(i % 40 < BEHIND - 1, now);
-            assert!(!g.rests(), "{i}");
+        let mut s = Single::new();
+        assert_eq!(s.pairs(100, true, true), Some(PATIENCE));
+        for wait in [4.0, 8.0, 16.0, 32.0, 32.0] {
+            assert!(s.g.has_given_up() && !s.g.has_given_up());
+            assert_eq!((s.g.slow(), s.g.level), (Some(Slow::Gpu), 0));
+            // Never longer than 32 s, or it would do nothing for minutes after what kept the Mac busy is over.
+            assert!((s.rest() - wait).abs() < 0.04, "{wait}");
+            assert_eq!(s.g.slow(), None);
+            // Each time it is seen within a second.
+            assert_eq!(s.pairs(100, true, true), Some(SETTLE + PATIENCE));
         }
-        now += PAIR * 20;
-        (0..ONE_BY_ONE).for_each(|_| g.single(false, now));
-        let mut waits = Vec::new();
-        for i in 0..4 {
-            // It is the same whether it falls behind or images are late for another reason.
-            let pairs = (1..100).find(|pair| {
-                if i % 2 == 0 {
-                    g.single(true, now + pair * PAIR);
-                } else {
-                    g.pair(true, now + pair * PAIR);
-                }
-                g.rests()
-            });
-            let most = if i % 2 == 0 { BEHIND } else { TOO_MANY };
-            assert_eq!(pairs, Some(most.into()));
-            now += pairs.unwrap() * PAIR;
-            assert!(g.has_given_up() && !g.has_given_up());
-            assert_eq!((g.slow(), g.level), (Some(Slow::Gpu), 0));
-            let wait = (0..).find(|s| {
-                g.tick(0, now + s * S);
-                !g.rests()
-            });
-            waits.push(wait.unwrap());
-            now += wait.unwrap() * S;
+        // What the user changes is tried at once.
+        s.g.start_afresh();
+        assert!(!s.g.rests());
+        assert_eq!(s.pairs(100, true, true), Some(PATIENCE));
+        assert!((s.rest() - 4.0).abs() < 0.04);
+    }
+
+    /// While someone played nearly every pair of up to 2.3 s was too late, every 24 s or so, while the GPU was at its lowest clock.
+    #[test]
+    fn a_generator_that_has_kept_up_is_not_given_up_for_a_slow_moment() {
+        let mut s = Single::new();
+        for _ in 0..5 {
+            assert_eq!(s.pairs(22 * 30, false, true), None);
+            assert_eq!(s.pairs(69, true, false), None);
         }
-        assert_eq!((waits, g.slow()), (vec![4, 8, 16, 32], None));
-        // Never longer than that, or it would do nothing for minutes after what kept the Mac busy is over.
-        (0..BEHIND).for_each(|_| g.single(true, now));
-        assert!(g.rests());
-        g.tick(0, now + 32 * S - 1);
-        assert!(g.rests());
-        g.tick(0, now + 32 * S);
-        assert!(!g.rests());
-        now += 32 * S;
-        // Once it has kept up for a while the next time is another matter.
-        now += FAILED_NS;
-        (0..BEHIND).for_each(|_| g.single(true, now));
-        assert!(g.rests());
-        g.tick(0, now + 4 * S);
-        assert!(!g.rests());
-        // And what the user changes is tried at once.
-        (0..BEHIND).for_each(|_| g.single(true, now + 4 * S));
-        assert!(g.rests());
-        g.start_afresh();
-        assert!(!g.rests());
+        // Nor for hitches one after the other, new as it may be.
+        let mut s = Single::new();
+        for _ in 0..20 {
+            assert_eq!(s.pairs(PATIENCE - 1, true, false), None);
+            assert_eq!(s.pairs(PATIENCE, false, true), None);
+        }
+    }
+
+    #[test]
+    fn one_that_has_kept_up_and_does_not_any_more_gets_a_short_rest_first() {
+        let mut s = Single::new();
+        assert_eq!(s.pairs(11 * 30, false, true), None);
+        assert_eq!(s.pairs(100, true, true), Some(MOST_PATIENCE));
+        assert!((s.rest() - 1.0).abs() < 0.04);
+        assert_eq!(s.pairs(100, true, true), Some(SETTLE + PATIENCE));
+        assert!((s.rest() - 4.0).abs() < 0.04);
+        // It works again, and the next time is another matter.
+        assert_eq!(s.pairs(11 * 30, false, true), None);
+        assert_eq!(s.pairs(100, true, true), Some(MOST_PATIENCE));
+        assert!((s.rest() - 1.0).abs() < 0.04);
+        assert_eq!(s.pairs(100, true, true), Some(SETTLE + PATIENCE));
+        assert!((s.rest() - 4.0).abs() < 0.04);
+    }
+
+    #[test]
+    fn a_generator_that_hangs_is_given_up_sooner() {
+        let mut s = Single::new();
+        assert_eq!(s.pairs(11 * 30, false, true), None);
+        let hangs = (1..).find(|_| {
+            s.now += Single::PAIR;
+            s.g.hangs(s.now);
+            s.g.rests()
+        });
+        assert_eq!(hangs, Some(MOST_PATIENCE / HANGS));
+        assert!(u64::from(MOST_PATIENCE / HANGS) * Single::PAIR < S * 6 / 10);
+    }
+
+    /// Late images are for the lead to make up for, but when none at all is shown there is nothing to wait for.
+    #[test]
+    fn a_generator_that_keeps_up_for_nothing_is_given_up_after_three_seconds() {
+        let mut s = Single::new();
+        assert_eq!(s.pairs(300, false, true), None);
+        let from = s.now;
+        assert!(s.pairs(200, false, false).is_some());
+        let took = (s.now - from) as f64 / S as f64;
+        assert!((3.0..3.8).contains(&took), "{took}");
+        // As long as one in four is shown it is worth while.
+        let mut s = Single::new();
+        for _ in 0..200 {
+            assert_eq!(s.pairs(3, false, false), None);
+            assert_eq!(s.pairs(1, false, true), None);
+        }
     }
 
     #[test]

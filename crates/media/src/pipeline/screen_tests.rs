@@ -73,7 +73,7 @@ fn target(gpu: &Gpu) -> Texture {
     gpu.device().newTextureWithDescriptor(&descriptor).unwrap()
 }
 
-/// The green of the pixel in the middle.
+/// The green of the pixel in the middle, in steps of 8 bits.
 fn green(target: &Texture) -> u8 {
     let mut pixel = [0u8; 4];
     let region = MTLRegion {
@@ -93,7 +93,8 @@ fn green(target: &Texture) -> u8 {
             0,
         );
     }
-    pixel[1]
+    let step = u32::from_le_bytes(pixel) >> 10 & 1023;
+    (f64::from(step) * 255.0 / 1023.0).round() as u8
 }
 
 /// Draws as the display thread does, but to a texture.
@@ -104,7 +105,7 @@ fn show(gpu: &Gpu, frame: Frame, target: &Texture) -> Done {
     draw_to_screen(
         gpu,
         &renderer,
-        (None, frame),
+        (None, frame, None),
         target,
         &look,
         |_| (),
@@ -251,12 +252,16 @@ fn a_picture_that_is_just_being_enlarged_is_waited_for() {
     };
     assert!((0..500).any(is_made));
     let picture = |frame: &Frame| Picture {
+        before: None,
         frame: frame.clone(),
         enlarged: None,
         fast: shared.engine().enlarge.before_drawing(SIZE, now_ns()),
         new: None,
         latch_ns: 0,
         look: Look::from(&Settings::default()),
+        bright: false,
+        synced: true,
+        push: None,
         held: false,
     };
     // Whatever was in this memory before is not to be seen.
@@ -317,11 +322,15 @@ fn a_held_image_is_handed_over_when_it_is_drawn() {
                 moment,
                 generated: false,
             }),
+            before: None,
             frame,
             enlarged: None,
             fast: None,
             latch_ns: 0,
             look: Look::from(&Settings::default()),
+            bright: false,
+            synced: false,
+            push: None,
             held: true,
         };
         screen.draw(picture).unwrap();
@@ -380,12 +389,16 @@ fn time_of_enlarging_a_game() {
             ready_ns = now_ns() - start;
         }
         let picture = Picture {
+            before: None,
             frame: frames[i as usize % frames.len()].clone(),
             enlarged: None,
             fast,
             new: None,
             latch_ns: 0,
             look: Look::from(&Settings::default()),
+            bright: false,
+            synced: true,
+            push: None,
             held: false,
         };
         let before = now_ns();
@@ -407,4 +420,330 @@ fn time_of_enlarging_a_game() {
         on_gpu[on_gpu.len() - 1] as f64 / 1e6,
         on_gpu.iter().max().copied().unwrap_or(0) as f64 / 1e6,
     );
+}
+
+/// The recorded frames of a real game in this folder, in order, or a scene of our own if there is none.
+fn frames_of_play() -> Vec<Frame> {
+    let folder = std::env::var("FRAMES").unwrap_or_default();
+    let mut names: Vec<_> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| path.extension().is_some_and(|e| e == "nv12"))
+        .collect();
+    names.sort();
+    let read = |path: &std::path::PathBuf| {
+        let name = path.file_stem()?.to_str()?.to_owned();
+        let (w, h) = name.rsplit('-').next()?.split_once('x')?;
+        let bytes = std::fs::read(path).ok()?;
+        Frame::from_nv12(w.parse().ok()?, h.parse().ok()?, &bytes, 0, 0).ok()
+    };
+    let frames: Vec<Frame> = names.iter().filter_map(read).collect();
+    if frames.len() > 2 {
+        return frames;
+    }
+    let scene = SyntheticScene::new(1920, 1080, 3);
+    (0..12)
+        .map(|i| scene.frame(f64::from(i) / 30.0).unwrap())
+        .collect()
+}
+
+/// Pairs one after the other for longer than any other test, with a picture drawn 60 times a second beside it, and what each
+/// second of that took. In play every 640 pairs or so there was a second and a half in which nothing was ready in time.
+#[test]
+#[ignore = "takes most of a minute"]
+fn probe_long_run() {
+    let number = |name: &str, usual: usize| {
+        let text = std::env::var(name).unwrap_or_default();
+        text.parse().unwrap_or(usual)
+    };
+    // How often each picture is drawn, which stands for a richer picture, and how long after the last one, in nanoseconds: as
+    // on a display of 120 Hz, against which the pairs drift.
+    let (pairs, draws) = (number("PAIRS", 1450), number("DRAWS", 1));
+    let every = number("EVERY", 16_666_667) as u64;
+    let way = std::env::var("WAY").unwrap_or_default();
+    let gpu = Gpu::new().unwrap();
+    let frames = frames_of_play();
+    let (w, h) = frames[0].size();
+    let engine = FrameGenEngine::Apple;
+    let quality = b30_core::settings::MotionQuality::Seimbang;
+    let mut generator = FrameGen::with_engine(&gpu, w, h, quality, engine).unwrap();
+    match way.as_str() {
+        "quick" => generator.only_way(crate::AppleWay::Quick).unwrap(),
+        "conversion" => generator.only_way(crate::AppleWay::Conversion).unwrap(),
+        _ => {}
+    }
+    let params = FrameGenParams::default();
+    let began = std::time::Instant::now();
+    let loading = |generator: &mut FrameGen| {
+        let pair = generator.begin_pair(&frames[0], &frames[1], &params);
+        *pair.verdict() == crate::Verdict::Loading
+    };
+    while loading(&mut generator) && began.elapsed() < Duration::from_secs(12) {
+        std::thread::sleep(Duration::from_millis(33));
+    }
+    println!(
+        "{w}x{h}, {} frames, way {way:?}, loaded after {:.1} s",
+        frames.len(),
+        began.elapsed().as_secs_f64()
+    );
+    // There and back, so that neighbours stay neighbours.
+    let turn = 2 * (frames.len() - 1);
+    let at = |i: usize| (i % turn).min(turn - i % turn);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let drawn = Arc::new(std::sync::Mutex::new(Vec::<f64>::new()));
+    let start = std::time::Instant::now();
+    let sleep_until = |next: std::time::Instant| {
+        std::thread::sleep(next.saturating_duration_since(std::time::Instant::now()));
+    };
+    let drawing = (draws > 0).then(|| {
+        let (gpu, frames, stop, drawn) = (gpu.clone(), frames.clone(), stop.clone(), drawn.clone());
+        std::thread::spawn(move || {
+            let renderer = Renderer::new(&gpu).unwrap();
+            // SAFETY: a valid size.
+            let descriptor = unsafe {
+                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                    Renderer::TARGET,
+                    3600,
+                    2260,
+                    false,
+                )
+            };
+            descriptor.setStorageMode(MTLStorageMode::Private);
+            descriptor.setUsage(MTLTextureUsage::RenderTarget);
+            let target = gpu.device().newTextureWithDescriptor(&descriptor).unwrap();
+            let look = Look::from(&Settings::default());
+            for i in 0u32.. {
+                sleep_until(start + Duration::from_nanos(u64::from(i) * every));
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                for _ in 0..draws {
+                    let drawn = drawn.clone();
+                    let done = move |result: Result<Duration, MediaError>| {
+                        let ms = result.map_or(0.0, |time| time.as_secs_f64() * 1e3);
+                        drawn.lock().unwrap().push(ms);
+                    };
+                    let frame = (None, frames[i as usize % frames.len()].clone(), None);
+                    draw_to_screen(&gpu, &renderer, frame, &target, &look, |_| (), done).unwrap();
+                }
+            }
+        })
+    });
+    // Something for the GPU to do all the time on one of its cores, so that it is never idle: its clock follows that.
+    let heat = number("HEAT", 0);
+    let heating = (heat > 0).then(|| {
+        let (gpu, stop) = (gpu.clone(), stop.clone());
+        let (rounds, groups) = (number("ROUNDS", 20_000) as u32, number("GROUPS", 1));
+        std::thread::spawn(move || heat_up(&gpu, &stop, heat, rounds, groups))
+    });
+    let usual = |times: &mut Vec<f64>| {
+        times.sort_by(f64::total_cmp);
+        let at = |p: usize| times.get(times.len() * p / 100).copied().unwrap_or(0.0);
+        (at(50), at(95), times.last().copied().unwrap_or(0.0))
+    };
+    let mut last = frames[0].clone();
+    let (mut found, mut ready, mut none, mut line) = (Vec::new(), Vec::new(), 0, String::new());
+    for i in 0..pairs {
+        let next = start + Duration::from_nanos(i as u64 * 33_366_667);
+        sleep_until(next);
+        // The same pixels with the time that they would have.
+        let b = {
+            use objc2_core_foundation::Type;
+            let buffer = frames[at(i + 1)].pixel_buffer().retain();
+            let pts = (i as u64 + 2) * 33_366_667;
+            Frame::from_pixel_buffer(buffer, pts, pts).unwrap()
+        };
+        let a = std::mem::replace(&mut last, b.clone());
+        let pair = generator.begin_pair(&a, &b, &params);
+        found.push(next.elapsed().as_secs_f64() * 1e3);
+        let (send, receive) = channel();
+        let made = generator.render_then(&pair, 0.5, move |_, result| {
+            _ = send.send(result.is_ok());
+        });
+        if made.is_some() && receive.recv_timeout(LONG) == Ok(true) {
+            let ms = next.elapsed().as_secs_f64() * 1e3;
+            line.push(match ms {
+                ms if ms > 34.0 => 'X',
+                ms if ms > 30.0 => 'x',
+                _ => '.',
+            });
+            ready.push(ms);
+        } else {
+            none += 1;
+            line.push('-');
+        }
+        if (i + 1) % 30 == 0 {
+            let (f, r) = (usual(&mut found), usual(&mut ready));
+            let d = usual(&mut std::mem::take(&mut *drawn.lock().unwrap()));
+            // How long after the beginning of the pair something is drawn first.
+            let after = (every - (i as u64 * 33_366_667) % every) as f64 / 1e6;
+            println!(
+                "{:4} at {after:4.1} found {:5.1} ready {:5.1} p95 {:5.1} worst {:5.1} none {none} drawn {:4.2} p95 {:4.2} {line}",
+                i + 1,
+                f.0,
+                r.0,
+                r.1,
+                r.2,
+                d.0,
+                d.1
+            );
+            (found, ready, none) = (Vec::new(), Vec::new(), 0);
+            line.clear();
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Some(drawing) = drawing {
+        drawing.join().unwrap();
+    }
+    if let Some(heating) = heating {
+        heating.join().unwrap();
+    }
+}
+
+/// Keeps this many small pieces of work with the GPU, one after the other on a queue of their own.
+fn heat_up(
+    gpu: &Gpu,
+    stop: &std::sync::atomic::AtomicBool,
+    in_flight: usize,
+    rounds: u32,
+    groups: usize,
+) {
+    const SOURCE: &str = "#include <metal_stdlib>\nusing namespace metal;\nkernel void heat(device atomic_uint& found [[buffer(0)]], constant uint& rounds [[buffer(1)]], uint id [[thread_position_in_grid]]) { uint x = id + rounds; for (uint i = 0; i < rounds; ++i) { x = x * 1664525u + 1013904223u; } if (x == 77u) { atomic_store_explicit(&found, x, memory_order_relaxed); } }";
+    let library = gpu.compile("heat.metal", SOURCE).unwrap();
+    let function = library
+        .newFunctionWithName(&objc2_foundation::NSString::from_str("heat"))
+        .unwrap();
+    let pipeline = gpu
+        .device()
+        .newComputePipelineStateWithFunction_error(&function)
+        .unwrap();
+    let queue = gpu.device().newCommandQueue().unwrap();
+    let place = gpu
+        .device()
+        .newBufferWithLength_options(16, MTLResourceOptions::StorageModeShared)
+        .unwrap();
+    let mut on_the_way = std::collections::VecDeque::new();
+    let (mut count, mut busy) = (0u32, 0.0);
+    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+        while on_the_way.len() < in_flight {
+            let commands = queue.commandBuffer().unwrap();
+            let encoder = commands.computeCommandEncoder().unwrap();
+            encoder.setComputePipelineState(&pipeline);
+            // SAFETY: the shader has these two arguments, and Metal copies the second here.
+            unsafe {
+                encoder.setBuffer_offset_atIndex(Some(&place), 0, 0);
+                encoder.setBytes_length_atIndex(NonNull::from(&rounds).cast(), 4, 1);
+            }
+            let one = |width| MTLSize {
+                width,
+                height: 1,
+                depth: 1,
+            };
+            encoder.dispatchThreadgroups_threadsPerThreadgroup(one(groups), one(32));
+            encoder.endEncoding();
+            commands.commit();
+            on_the_way.push_back(commands);
+        }
+        let first = on_the_way.pop_front().unwrap();
+        first.waitUntilCompleted();
+        count += 1;
+        busy += first.GPUEndTime() - first.GPUStartTime();
+    }
+    println!(
+        "heat: {count} pieces of {:.0} us",
+        busy * 1e6 / f64::from(count.max(1))
+    );
+}
+
+#[test]
+fn the_test_picture_comes_and_goes_at_any_time() {
+    let gpu = Gpu::new().unwrap();
+    let shared = Arc::new(Shared::new());
+    let layer = CAMetalLayer::new();
+    layer.setDevice(Some(gpu.device()));
+    layer.setPixelFormat(Renderer::TARGET);
+    layer.setDrawableSize(CGSize::new(640.0, 360.0));
+    let renderer = Renderer::new(&gpu).unwrap();
+    let mut screen = Screen::new(gpu.clone(), renderer, layer.clone(), shared.clone());
+    let refresh = |screen: &mut Screen| {
+        let next_ns = now_ns() + 8_333_333;
+        let again = screen.show(Event::Refresh { next_ns });
+        std::thread::sleep(Duration::from_millis(5));
+        again
+    };
+    assert!(!screen.show(Event::Woken), "there is nothing to show");
+    drop(shared.engine().test(Some(MotionSpeed::Sedang)));
+    assert!(screen.show(Event::Woken), "it needs no frame to wake up");
+    for size in [(640.0, 360.0), (800.0, 600.0)] {
+        layer.setDrawableSize(CGSize::new(size.0, size.1));
+        // The first ones are there at once, and nothing takes them away without a window.
+        shared.meter().reset();
+        for _ in 0..3 {
+            assert!(refresh(&mut screen));
+        }
+        assert!(screen.test.is_some());
+    }
+    assert!(shared.engine().shown.is_none());
+    drop(shared.engine().test(None));
+    screen.show(Event::Woken);
+    assert!(screen.test.is_none(), "its memory is free");
+    let totals = shared.meter().totals;
+    assert!(totals.repeated >= 3, "{totals:?}");
+    std::thread::sleep(WHILE);
+    assert_eq!(gpu.failure_count(), 0, "{:?}", gpu.last_failure());
+}
+
+/// The setting for light above white is changed in the middle of a game. The images on their way stay as they are, and the next
+/// one has the other format. At the size of this screen, because that is what takes time.
+#[test]
+fn the_format_changes_from_one_image_to_the_next() {
+    let gpu = Gpu::new().unwrap();
+    let shared = Arc::new(Shared::new());
+    let layer = CAMetalLayer::new();
+    layer.setDevice(Some(gpu.device()));
+    layer.setDrawableSize(CGSize::new(3600.0, 2338.0));
+    let renderer = Renderer::new(&gpu).unwrap();
+    let screen = Screen::new(gpu.clone(), renderer, layer.clone(), shared.clone());
+    let frame = SyntheticScene::new(1920, 1080, 3).frame(0.0).unwrap();
+    let mut times = Vec::new();
+    let formats = [false, false, true, true, false, false, true];
+    for (i, bright) in formats.into_iter().enumerate() {
+        let light = if bright { 250 } else { 100 };
+        let picture = Picture {
+            // Also while two halves are compared.
+            before: (i % 2 == 1).then(|| frame.clone()),
+            frame: frame.clone(),
+            enlarged: None,
+            fast: None,
+            new: None,
+            latch_ns: 0,
+            look: Look {
+                light,
+                ..Look::from(&Settings::default())
+            },
+            bright,
+            synced: true,
+            push: None,
+            held: true,
+        };
+        let before = now_ns();
+        screen.draw(picture).unwrap();
+        times.push((now_ns() - before) as f64 / 1e6);
+        let format = if bright {
+            Renderer::BRIGHT
+        } else {
+            Renderer::TARGET
+        };
+        let held = screen.held.borrow();
+        assert_eq!(
+            held.as_ref().unwrap().drawable.texture().pixelFormat(),
+            format
+        );
+    }
+    println!(
+        "the display thread takes {times:.2?} ms for normal, normal, bright, bright, normal, normal, bright"
+    );
+    std::thread::sleep(WHILE);
+    assert_eq!(gpu.failure_count(), 0, "{:?}", gpu.last_failure());
 }

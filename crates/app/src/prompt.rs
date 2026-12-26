@@ -8,7 +8,8 @@ use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::*;
 use objc2_foundation::NSString;
 
-use crate::controls::{COLUMN, Maker, ROW, Text, activate, glass, label, pad, stack};
+use crate::controls::{COLUMN, Maker, ROW, Text, activate, floating, label, stack};
+use crate::look::colour;
 use crate::text::{Answer, Question};
 
 const WIDTH: f64 = 400.0;
@@ -32,7 +33,6 @@ impl Prompt {
         let buttons = stack(mtm, ROW, 8.0, &[]);
         let add = |title: &str, name: &str, act: Box<dyn Fn()>| {
             let button = maker.button(title, name, act);
-            button.setControlSize(NSControlSize::Large);
             buttons.addArrangedSubview(&button);
         };
         let Question(device) = &question;
@@ -44,7 +44,7 @@ impl Prompt {
         }
         let column = stack(mtm, COLUMN, 8.0, &[&title, &detail, &buttons]);
         column.setCustomSpacing_afterView(16.0, &detail);
-        let root = Retained::into_super(glass(mtm, &pad(mtm, &column, 20.0, 16.0), 14.0));
+        let root = floating(mtm, &column, 20.0, 16.0);
         root.setAccessibilityLabel(Some(&NSString::from_str(&question.title())));
         view.addSubview(&root);
         activate(&[
@@ -71,7 +71,7 @@ fn texts(
 ) -> (Retained<NSTextField>, Retained<NSTextField>) {
     let title = label(mtm, &question.title(), Text::Title);
     let detail = label(mtm, question.detail(), Text::Hint);
-    detail.setTextColor(Some(&NSColor::labelColor()));
+    detail.setTextColor(Some(&colour::paper()));
     for text in [&title, &detail] {
         text.setPreferredMaxLayoutWidth(WIDTH);
     }

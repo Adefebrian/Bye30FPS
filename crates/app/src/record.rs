@@ -16,42 +16,6 @@ const REAL: usize = 6;
 const REAL_EVERY: u32 = 7;
 const REAL_BURSTS: u32 = 8;
 
-/// Real frames to train a network on: so many in a row, every so many seconds, until they fill so much of the disk.
-const SAMPLE: usize = 5;
-const SAMPLE_EVERY: u32 = 15;
-/// Now and then many in a row instead, for what gathers over time.
-const LONG: usize = 45;
-const LONG_EVERY: u32 = 75;
-const SAMPLED: u64 = 8 << 30;
-
-/// Call it after every second. Writes some frames of the game to `folder`, on a thread of its own. `written` counts the bytes.
-pub fn sample(pipeline: &Pipeline, folder: &Path, passed: u32, written: &std::cell::Cell<u64>) {
-    if passed % SAMPLE_EVERY == 0 && written.get() < SAMPLED {
-        pipeline.keep_real(if passed % LONG_EVERY == 0 { LONG } else { SAMPLE });
-        return;
-    }
-    let frames = pipeline.kept_real();
-    if frames.is_empty() {
-        return;
-    }
-    let bytes: u64 = frames.iter().map(|f| f.pixels.len() as u64).sum();
-    written.set(written.get() + bytes);
-    let folder = folder.to_owned();
-    std::thread::spawn(move || {
-        _ = std::fs::create_dir_all(&folder);
-        for frame in frames {
-            _ = std::fs::write(folder.join(name(&frame)), frame.pixels);
-        }
-    });
-}
-
-/// The second number is how long it took from the source to the app, both in microseconds.
-fn name(frame: &b30_media::RealFrame) -> String {
-    let (w, h) = frame.size;
-    let took = frame.arrival_ns.saturating_sub(frame.pts_ns) / 1000;
-    format!("real-{}-{took}-{w}x{h}.nv12", frame.arrival_ns / 1000)
-}
-
 /// Call it at the start and after every second, of which there are `seconds`.
 pub fn tick(pipeline: &Pipeline, folder: &Path, passed: u32, seconds: u32) {
     match passed {
@@ -102,7 +66,11 @@ fn write(pipeline: &Pipeline, folder: &Path) -> std::io::Result<()> {
         std::fs::write(folder.join(format!("{moment:.4}-{w}x{h}.nv12")), pixels)?;
     }
     for frame in pipeline.kept_real() {
-        std::fs::write(folder.join(name(&frame)), frame.pixels)?;
+        let (w, h) = frame.size;
+        // The second number is how long it took from the source to the app, both in microseconds.
+        let took = frame.arrival_ns.saturating_sub(frame.pts_ns) / 1000;
+        let name = format!("real-{}-{took}-{w}x{h}.nv12", frame.arrival_ns / 1000);
+        std::fs::write(folder.join(name), frame.pixels)?;
     }
     Ok(())
 }

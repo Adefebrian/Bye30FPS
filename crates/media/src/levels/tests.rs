@@ -1,7 +1,8 @@
 use b30_core::cadence::Change;
 
 use super::*;
-use crate::ChangeMeter;
+use crate::CaptureMode;
+use crate::capture::Eyes;
 
 const W: usize = 640;
 const H: usize = 352;
@@ -67,8 +68,31 @@ fn compressed(luma: &mut [f64]) {
     }
 }
 
-/// A frame of a picture given as luma of the console, 16 to 235, and what the change meter says about its levels.
+/// A frame of a picture given as luma of the console, 16 to 235, and what the change meter says about its levels. It moves.
 fn arrives(way: Way, picture: impl Fn(usize, usize) -> u8) -> (Frame, FrameSample) {
+    let bytes = sent(way, picture);
+    let luma = &bytes[..W * H];
+    let (lowest, highest) = (*luma.iter().min().unwrap(), *luma.iter().max().unwrap());
+    let frame = Frame::from_nv12(W as u32, H as u32, &bytes, 0, 0).unwrap();
+    (frame, sample(lowest, highest))
+}
+
+/// The same for a frame in which nothing is new.
+fn still((frame, mut sample): (Frame, FrameSample)) -> (Frame, FrameSample) {
+    sample.change.changed = Some(0.0);
+    (frame, sample)
+}
+
+/// The same for the first frame of another picture.
+fn cut((frame, sample): &(Frame, FrameSample)) -> (Frame, FrameSample) {
+    let change = Change {
+        strength: 1e9,
+        changed: Some(1.0),
+    };
+    (frame.clone(), FrameSample { change, ..*sample })
+}
+
+fn sent(way: Way, picture: impl Fn(usize, usize) -> u8) -> Vec<u8> {
     let mut luma: Vec<f64> = (0..W * H)
         .map(|i| f64::from(picture(i % W, i / W)))
         .collect();
@@ -88,18 +112,15 @@ fn arrives(way: Way, picture: impl Fn(usize, usize) -> u8) -> (Frame, FrameSampl
         }
     }
     let mut bytes: Vec<u8> = luma.iter().map(|y| *y as u8).collect();
-    let lowest = *bytes.iter().min().unwrap();
-    let highest = *bytes.iter().max().unwrap();
     bytes.resize(W * H * 3 / 2, 128);
-    let frame = Frame::from_nv12(W as u32, H as u32, &bytes, 0, 0).unwrap();
-    (frame, sample(lowest, highest))
+    bytes
 }
 
 fn sample(lowest: u8, highest: u8) -> FrameSample {
     FrameSample {
         change: Change {
             strength: 0.0,
-            changed: Some(0.0),
+            changed: Some(0.5),
         },
         luma: 0.0,
         lowest,
@@ -209,24 +230,115 @@ fn a_dark_menu_does_not_make_right_levels_go_back_and_forth() {
     let menu = arrives(Way::Right, text(29));
     let mut changes = 0;
     for _ in 0..60 {
-        changes += watch(&mut meter, &game, MINUTE / 2).0;
-        changes += watch(&mut meter, &menu, MINUTE / 2).0;
+        for picture in [&game, &menu] {
+            changes += watch(&mut meter, &cut(picture), 1).0;
+            changes += watch(&mut meter, picture, MINUTE / 2).0;
+        }
     }
-    assert!(changes <= 5, "{changes} changes in an hour");
+    assert_eq!(changes, 1, "changes in an hour");
     assert_eq!(watch(&mut meter, &game, MINUTE).1, Levels::Video);
 }
 
+/// Streaming apps have pages in #141414 up to the edges, and grey ones follow them.
+#[test]
+fn a_dark_page_with_right_levels_is_not_taken_for_a_margin() {
+    let mut meter = LevelMeter::new(true);
+    let game = arrives(Way::Right, street(false, 16, 235));
+    assert_eq!(watch(&mut meter, &game, 6), (1, Levels::Video));
+    let page = arrives(Way::Right, |x, y| {
+        if in_margin(x, y) {
+            33
+        } else {
+            40 + (x / 8) as u8
+        }
+    });
+    assert_eq!(watch(&mut meter, &page, 5 * MINUTE), (0, Levels::Video));
+    let grey = arrives(Way::Right, street(false, 60, 150));
+    assert_eq!(watch(&mut meter, &cut(&grey), 1), (0, Levels::Video));
+}
+
+/// A card may show a picture of its own while it has none of a console, with other levels than the console's.
 #[test]
 fn what_the_card_shows_without_a_signal_does_not_decide_for_the_game() {
     let mut meter = LevelMeter::new(true);
-    // Black all over says nothing, a picture of its own does.
     let black = arrives(Way::Plain, |_, _| 16);
     assert_eq!(watch(&mut meter, &black, MINUTE), (0, Levels::Squeezed));
-    let own = arrives(Way::Plain, text(16));
-    assert_eq!(watch(&mut meter, &own, MINUTE), (1, Levels::Video));
+    let mut own = still(arrives(Way::Plain, text(16)));
+    assert_eq!(watch(&mut meter, &cut(&own), 1), (0, Levels::Squeezed));
+    assert_eq!(watch(&mut meter, &own, MINUTE), (0, Levels::Squeezed));
+    // A word in it blinks.
+    own.1.change.changed = Some(0.05);
+    assert_eq!(watch(&mut meter, &own, MINUTE), (0, Levels::Squeezed));
     let game = arrives(Way::Squeezed, street(true, 16, 235));
+    assert_eq!(watch(&mut meter, &cut(&game), 1), (0, Levels::Squeezed));
+    assert_eq!(watch(&mut meter, &game, MINUTE), (0, Levels::Squeezed));
+
+    // One that moves cannot be told from a game. Of the real one the margin says it, and the levels change with the picture.
+    let mut meter = LevelMeter::new(true);
+    own.1.change.changed = Some(0.5);
+    assert_eq!(watch(&mut meter, &own, MINUTE), (1, Levels::Video));
     assert_eq!(watch(&mut meter, &game, 599), (0, Levels::Video));
-    assert_eq!(watch(&mut meter, &game, MINUTE), (1, Levels::Squeezed));
+    assert_eq!(watch(&mut meter, &cut(&game), 1), (1, Levels::Squeezed));
+}
+
+#[test]
+fn nobody_sees_the_levels_change_while_playing() {
+    let grey = arrives(Way::Right, street(false, 60, 150));
+    let dark = arrives(Way::Right, street(false, 16, 90));
+    let black = arrives(Way::Right, |_, _| 16);
+    // It begins with a scene that says nothing, so the right levels are found later.
+    for (what, other) in [("a cut", cut(&grey)), ("black", black)] {
+        let mut meter = LevelMeter::new(true);
+        assert_eq!(watch(&mut meter, &grey, MINUTE), (0, Levels::Squeezed));
+        assert_eq!(watch(&mut meter, &dark, MINUTE), (0, Levels::Squeezed));
+        assert_eq!(watch(&mut meter, &grey, 60), (0, Levels::Squeezed));
+        let after = watch(&mut meter, &other, 1);
+        assert_eq!(after, (1, Levels::Video), "{what}");
+        for picture in [&grey, &dark, &cut(&dark)] {
+            assert_eq!(watch(&mut meter, picture, MINUTE), (0, Levels::Video));
+        }
+    }
+    // Something dark that was long ago does not count any more.
+    let mut meter = LevelMeter::new(true);
+    watch(&mut meter, &grey, MINUTE);
+    watch(&mut meter, &dark, MINUTE);
+    watch(&mut meter, &grey, MINUTE);
+    assert_eq!(watch(&mut meter, &cut(&grey), 1), (0, Levels::Squeezed));
+}
+
+/// The console is off, the card shows something of its own that moves, and then the console sends its picture, or only black.
+#[test]
+fn after_a_gap_in_the_frames_the_levels_are_found_afresh() {
+    let mode = CaptureMode {
+        width: W as u32,
+        height: H as u32,
+        fps: 60.0,
+        fourcc: 0,
+        compressed: true,
+    };
+    let frames = |way, picture: &dyn Fn(usize, usize) -> u8| {
+        let bytes = sent(way, picture);
+        move |ns| Frame::from_nv12(W as u32, H as u32, &bytes, ns, ns).unwrap()
+    };
+    let own = [0, 40].map(|shift| frames(Way::Plain, &move |x, y| text(16)(x + shift, y)));
+    let game = frames(Way::Squeezed, &street(false, 40, 235));
+    let black = frames(Way::Squeezed, &|_, _| 16);
+    for (what, next) in [("game", &game), ("black", &black)] {
+        for (gap_ms, expected) in [(100, Levels::Video), (600, Levels::Squeezed)] {
+            let mut eyes = Eyes::new(&mode);
+            let mut ns = 0;
+            for i in 0..60 {
+                ns += 16_666_667;
+                let (frame, _) = eyes.see(own[i / 2 % 2](ns)).unwrap();
+                assert!(i < 6 || frame.levels() == Levels::Video, "frame {i}");
+            }
+            ns += gap_ms * 1_000_000;
+            let (frame, sample) = eyes.see(next(ns)).unwrap();
+            assert_eq!(frame.levels(), expected, "{what} after {gap_ms} ms");
+            let is_black = what == "black" && expected == Levels::Squeezed;
+            assert_eq!(sample.black, is_black, "{what} after {gap_ms} ms");
+        }
+    }
 }
 
 #[test]

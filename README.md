@@ -82,17 +82,9 @@ The same test on 12 held-back frames from three GTA VI driving scenes:
 
 ## Install
 
-With a current Rust (built with 1.99) and Xcode's command line tools:
-
-```sh
-bash scripts/dmg.sh      # dist/Bye30FPS.dmg: open it, drag the app onto Applications
-```
-
-Or only the app, signed with your own certificate if you have one, so that macOS keeps the camera permission from one build to the next:
-
-```sh
-bash scripts/bundle.sh   # dist/Bye30FPS.app
-```
+1. Download **[Bye30FPS.dmg](https://github.com/Adefebrian/Bye30FPS/releases/latest/download/Bye30FPS.dmg)** and open it.
+2. Drag Bye30FPS onto Applications.
+3. Start it. The first time, macOS stops it, because the app is not notarized by Apple. Open System Settings, Privacy & Security, and click **Open Anyway**.
 
 You need an Apple silicon Mac with macOS 26 or later and an HDMI capture card. On the PS5, turn off HDCP, the copy protection that blocks capture. macOS asks for the camera and the microphone, because it sees a capture card as both. The interface is in Indonesian.
 
@@ -101,6 +93,18 @@ No card? Quit the app and try the built-in test scene:
 ```sh
 /Applications/Bye30FPS.app/Contents/MacOS/Bye30FPS --demo 30 --mode smooth
 ```
+
+<details>
+<summary>Build it yourself</summary>
+
+With a current Rust (built with 1.99) and Xcode's command line tools:
+
+```sh
+bash scripts/bundle.sh   # dist/Bye30FPS.app
+bash scripts/dmg.sh      # dist/Bye30FPS.dmg
+```
+
+</details>
 
 | Key | | Key | |
 | :---: | :--- | :---: | :--- |
